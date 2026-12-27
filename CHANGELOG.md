@@ -2,6 +2,12 @@
 
 所有日期均按 **Asia/Tokyo (UTC+9 / JST)** 记录。
 
+## [0.4.1] - 2026-12-27
+
+### Fixed
+- 修复 `models/gemini-live-1` 拒收纯 `TEXT` 响应模态（WebSocket `1007`）的问题：听译模式改为 `responseModalities: ["AUDIO"]` + `outputAudioTranscription: {}`，客户端读取译文字幕并丢弃音频字节，保持字幕静默不盖脚步声。
+- 优化 `_friendly_error()` 区分 `Spend cap breached` 与 `Permission denied`，避免消费上限报错误提示“无权限”。
+
 ## [0.4.0] - 2026-12-27
 
 ### Changed

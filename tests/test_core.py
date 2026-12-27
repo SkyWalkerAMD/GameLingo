@@ -270,12 +270,13 @@ class TestGcpClient(unittest.TestCase):
 
 
 class TestGeminiLiveClient(unittest.TestCase):
-    def test_incoming_setup_live_1_uses_text_modality(self) -> None:
+    def test_incoming_setup_live_1_uses_audio_and_output_transcription(self) -> None:
         msg = build_incoming_setup("gemini-live-1", target_lang="zh-CN", phrases=["bounty", "extract"])
         setup = msg["setup"]
         self.assertEqual(setup["model"], "models/gemini-live-1")
-        self.assertEqual(setup["generationConfig"]["responseModalities"], ["TEXT"])
+        self.assertEqual(setup["generationConfig"]["responseModalities"], ["AUDIO"])
         self.assertIn("inputAudioTranscription", setup)
+        self.assertIn("outputAudioTranscription", setup)
         sys_txt = setup["systemInstruction"]["parts"][0]["text"]
         self.assertIn("bounty", sys_txt)
         self.assertIn("ANY language", sys_txt)
@@ -318,13 +319,17 @@ class TestGeminiLiveClient(unittest.TestCase):
         self.assertTrue(done)
 
 
-    def test_friendly_error_explains_1008_permission_denied(self) -> None:
+    def test_friendly_error_explains_spend_cap_and_permission_denied(self) -> None:
         secret = "FAKE_GEMINI_KEY_ABC"
         c = GeminiLiveClient(secret)
-        msg = c._friendly_error(RuntimeError(f"received 1008 Permission denied for {secret}"))
-        self.assertNotIn(secret, msg)
-        self.assertIn("Gemini API", msg)
-        self.assertIn("[REDACTED]", msg)
+        msg_perm = c._friendly_error(RuntimeError(f"received 1008 Permission denied for {secret}"))
+        self.assertNotIn(secret, msg_perm)
+        self.assertIn("Gemini API", msg_perm)
+        self.assertIn("[REDACTED]", msg_perm)
+        msg_cap = c._friendly_error(RuntimeError(f"received 1008 Spend cap breached for {secret}"))
+        self.assertNotIn(secret, msg_cap)
+        self.assertIn("Spend cap", msg_cap)
+        self.assertNotIn("没有调用 Gemini API 的权限", msg_cap)
 
 
 class TestHotkey(unittest.TestCase):

@@ -97,7 +97,8 @@ def build_incoming_setup(
             }
         }
 
-    # gemini-live-1 (default): pure TEXT output saves audio output tokens and avoids talking over footsteps.
+    # gemini-live-1 requires responseModalities=["AUDIO"]; incoming mode reads outputAudioTranscription
+    # and ignores audio bytes so subtitles stay silent and never cover game footsteps.
     return {
         "setup": {
             "model": f"models/{model}",
@@ -109,15 +110,21 @@ def build_incoming_setup(
                             f"Listen to the speaker in ANY language and output ONLY the concise, natural "
                             f"translation into {target_lang}. "
                             f"NEVER answer questions, NEVER add explanations, NEVER greet, and NEVER reply conversationally. "
-                            f"If the audio contains only gunfire, footsteps, noise, or silence, output an empty string."
+                            f"If the audio contains only gunfire, footsteps, noise, or silence, stay completely silent."
                             + glossary
                         )
                     }
                 ]
             },
             "inputAudioTranscription": {},
+            "outputAudioTranscription": {},
             "generationConfig": {
-                "responseModalities": ["TEXT"],
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": {"voiceName": voice_name or "Fola"}
+                    }
+                },
             },
         }
     }
@@ -487,7 +494,12 @@ class GeminiLiveClient:
     def _friendly_error(self, exc: Exception) -> str:
         msg = redact_secret(str(exc), self._api_key)
         lower = msg.lower()
-        if "permission denied" in lower or "1008" in lower or "api key not valid" in lower:
+        if "spend cap" in lower:
+            return (
+                f"{msg} | 提示：当前项目触发了消费上限（Spend cap），"
+                "请在 Google Cloud Billing -> Budgets & alerts 中调高或解除上限后重试。"
+            )
+        if "permission denied" in lower or "api key not valid" in lower:
             return (
                 f"{msg} | 提示：当前填写的 Key 没有调用 Gemini API 的权限"
                 "（请不要填仅限 Translation/STT/TTS 三件套的 Key，改填允许调用 Gemini API 的密钥）。"
