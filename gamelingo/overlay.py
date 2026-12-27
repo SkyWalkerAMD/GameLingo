@@ -18,6 +18,7 @@ class SubtitleEntry:
     original: str
     translated: str
     timestamp: float
+    lang_tag: str = ""
 
 
 class SubtitleOverlay:
@@ -166,13 +167,14 @@ class SubtitleOverlay:
         self._status_color = color
         self._status_label.configure(text=text, fg=color)
 
-    def push_entry(self, direction: str, original: str, translated: str) -> None:
+    def push_entry(self, direction: str, original: str, translated: str, lang_tag: str = "") -> None:
         self._entries.append(
             SubtitleEntry(
                 direction=direction,
                 original=original.strip(),
                 translated=translated.strip(),
                 timestamp=time.monotonic(),
+                lang_tag=lang_tag.strip().upper(),
             )
         )
         if len(self._entries) > self._max_lines:
@@ -218,8 +220,10 @@ class SubtitleOverlay:
             for entry in self._entries[-self._max_lines :]:
                 row = tk.Frame(self._body, bg="#0f172a")
                 row.pack(fill="x", pady=2)
-                tag = "[听]" if entry.direction == "in" else "[说]"
-                tag_color = "#38bdf8" if entry.direction == "in" else "#4ade80"
+                if entry.direction == "in":
+                    tag = f"[听·{entry.lang_tag}]" if entry.lang_tag else "[听]"
+                else:
+                    tag = "[说]"
                 main_color = "#f8fafc" if entry.direction == "in" else "#bbf7d0"
 
                 tk.Label(

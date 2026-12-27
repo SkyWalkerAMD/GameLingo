@@ -18,13 +18,20 @@ from gamelingo.audio import (
     pcm16_rms,
     prepare_output_pcm16,
 )
-from gamelingo.config import AppConfig, load_config, save_config
+from gamelingo.config import AUTO_DETECT_GROUPS, LISTEN_LANGUAGES, AppConfig, load_config, save_config
 from gamelingo.gcp_client import (
     GcpApiError,
     GoogleCloudClient,
+    TranscriptionResult,
     extract_pcm_from_wav,
     normalize_translate_lang,
     redact_secret,
+)
+from gamelingo.gemini_live_client import (
+    GeminiLiveClient,
+    build_incoming_setup,
+    build_outgoing_setup,
+    parse_server_content,
 )
 from gamelingo.hotkey import resolve_vk_code
 
@@ -51,8 +58,8 @@ class TestConfig(unittest.TestCase):
             path = Path(tmp) / "config.local.json"
             cfg = AppConfig(
                 gcp_api_key="test-placeholder-key",
-                preset_name="Hunt: Showdown 1896",
-                custom_phrases=["Rotjaw", "extract now"],
+                preset_name="通用 (Generic)",
+                custom_phrases=["Push", "extract now"],
                 ptt_key="MOUSE4",
                 overlay_font_size=18,
             )
@@ -61,10 +68,10 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(loaded.ptt_key, "MOUSE4")
             self.assertEqual(loaded.overlay_font_size, 18)
             phrases = loaded.effective_phrases()
-            self.assertIn("bounty", phrases)
+            self.assertIn("push", phrases)
             self.assertIn("extract now", phrases)
             # Deduplicated case-insensitively
-            self.assertEqual(sum(1 for p in phrases if p.lower() == "rotjaw"), 1)
+            self.assertEqual(sum(1 for p in phrases if p.lower() == "push"), 1)
 
     def test_load_ignores_unknown_keys(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -72,6 +79,18 @@ class TestConfig(unittest.TestCase):
             path.write_text('{"ptt_key": "G", "legacy_unknown_field": 123}', encoding="utf-8")
             loaded = load_config(path)
             self.assertEqual(loaded.ptt_key, "G")
+
+    def test_auto_detect_defaults_and_italian_included(self) -> None:
+        cfg = AppConfig()
+        self.assertEqual(cfg.listen_source_lang, "auto:asia")
+        self.assertEqual(AUTO_DETECT_GROUPS["auto:asia"], [["en-US", "ja-JP", "ko-KR", "ru-RU"]])
+        all_8 = [code for grp in AUTO_DETECT_GROUPS["auto:8"] for code in grp]
+        self.assertEqual(len(set(all_8)), 8)
+        self.assertIn("it-IT", all_8)
+        codes = [c for _lbl, c in LISTEN_LANGUAGES]
+        self.assertIn("it-IT", codes)
+        self.assertIn("auto:asia", codes)
+        self.assertIn("auto:8", codes)
 
 
 class TestAudioUtils(unittest.TestCase):
@@ -131,6 +150,8 @@ class TestGcpClient(unittest.TestCase):
         self.assertEqual(normalize_translate_lang("cmn-Hans-CN"), "zh-CN")
         self.assertEqual(normalize_translate_lang("en-US"), "en")
         self.assertEqual(normalize_translate_lang("ja-JP"), "ja")
+        self.assertEqual(normalize_translate_lang("auto:asia"), "")
+        self.assertEqual(normalize_translate_lang(""), "")
 
     def test_redact_secret(self) -> None:
         secret = "FAKE_SECRET_TOKEN_XYZ"
@@ -171,6 +192,69 @@ class TestGcpClient(unittest.TestCase):
         with patch.object(client._session, "post", return_value=mock_resp):
             self.assertEqual(client.translate("他在你后面", "zh-CN", "en"), "He's behind you!")
 
+    def test_translate_omits_source_on_auto(self) -> None:
+        client = GoogleCloudClient("dummy")
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "data": {"translations": [{"translatedText": "小心左边", "detectedSourceLanguage": "ja"}]}
+        }
+        with patch.object(client._session, "post", return_value=mock_resp) as mock_post:
+            text, detected = client.translate_with_meta("左気をつけて", "auto:asia", "zh-CN")
+            self.assertEqual(text, "小心左边")
+            self.assertEqual(detected, "ja")
+            sent_payload = mock_post.call_args.kwargs["json"]
+            self.assertNotIn("source", sent_payload)
+
+    def test_transcribe_auto_single_group_passes_3_alts(self) -> None:
+        client = GoogleCloudClient("dummy")
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "results": [
+                {
+                    "languageCode": "ja-jp",
+                    "alternatives": [{"transcript": "右に敵", "confidence": 0.92}],
+                }
+            ]
+        }
+        with patch.object(client._session, "post", return_value=mock_resp) as mock_post:
+            res = client.transcribe_auto(
+                b"\x01\x00" * 800,
+                AUTO_DETECT_GROUPS["auto:asia"],
+            )
+            self.assertEqual(res.text, "右に敵")
+            self.assertEqual(res.language_code, "ja-jp")
+            cfg = mock_post.call_args.kwargs["json"]["config"]
+            self.assertEqual(cfg["languageCode"], "en-US")
+            self.assertEqual(cfg["alternativeLanguageCodes"], ["ja-JP", "ko-KR", "ru-RU"])
+
+    def test_transcribe_auto_8_picks_higher_confidence_and_survives_partial_error(self) -> None:
+        client = GoogleCloudClient("dummy")
+        calls: list[str] = []
+
+        def fake_transcribe(_pcm, language_code, alternative_language_codes=None, phrases=None, model="default", *, thread_safe=False):
+            calls.append(language_code)
+            if language_code == "en-US":
+                return TranscriptionResult(text="ciao", language_code="en-US", confidence=0.41)
+            return TranscriptionResult(text="Attenzione dietro!", language_code="it-IT", confidence=0.94)
+
+        with patch.object(client, "transcribe_with_details", side_effect=fake_transcribe):
+            res = client.transcribe_auto(b"\x01\x00" * 800, AUTO_DETECT_GROUPS["auto:8"])
+            self.assertEqual(set(calls), {"en-US", "de-DE"})
+            self.assertEqual(res.language_code, "it-IT")
+            self.assertEqual(res.text, "Attenzione dietro!")
+
+        def fake_partial_fail(_pcm, language_code, alternative_language_codes=None, phrases=None, model="default", *, thread_safe=False):
+            if language_code == "en-US":
+                raise GcpApiError("transient error")
+            return TranscriptionResult(text="Achtung links", language_code="de-DE", confidence=0.88)
+
+        with patch.object(client, "transcribe_with_details", side_effect=fake_partial_fail):
+            res = client.transcribe_auto(b"\x01\x00" * 800, AUTO_DETECT_GROUPS["auto:8"])
+            self.assertEqual(res.language_code, "de-DE")
+            self.assertEqual(res.text, "Achtung links")
+
     def test_synthesize_decodes_wav_payload(self) -> None:
         client = GoogleCloudClient("dummy")
         raw = _make_sine_pcm16(660.0, 0.05, rate=24000, amp=0.2)
@@ -183,6 +267,64 @@ class TestGcpClient(unittest.TestCase):
             self.assertEqual(pcm, raw)
             self.assertEqual(sr, 24000)
             self.assertEqual(ch, 1)
+
+
+class TestGeminiLiveClient(unittest.TestCase):
+    def test_incoming_setup_live_1_uses_text_modality(self) -> None:
+        msg = build_incoming_setup("gemini-live-1", target_lang="zh-CN", phrases=["bounty", "extract"])
+        setup = msg["setup"]
+        self.assertEqual(setup["model"], "models/gemini-live-1")
+        self.assertEqual(setup["generationConfig"]["responseModalities"], ["TEXT"])
+        self.assertIn("inputAudioTranscription", setup)
+        sys_txt = setup["systemInstruction"]["parts"][0]["text"]
+        self.assertIn("bounty", sys_txt)
+        self.assertIn("ANY language", sys_txt)
+
+    def test_incoming_setup_live_translate_uses_translation_config(self) -> None:
+        msg = build_incoming_setup("gemini-4-live-translate", target_lang="zh-CN")
+        setup = msg["setup"]
+        self.assertEqual(setup["model"], "models/gemini-4-live-translate")
+        self.assertEqual(setup["generationConfig"]["responseModalities"], ["AUDIO"])
+        self.assertEqual(setup["generationConfig"]["translationConfig"]["targetLanguageCode"], "zh-CN")
+
+    def test_outgoing_setup_live_1_uses_audio_and_voice(self) -> None:
+        msg = build_outgoing_setup("gemini-live-1", target_lang="en", voice_name="Fola")
+        gen = msg["setup"]["generationConfig"]
+        self.assertEqual(gen["responseModalities"], ["AUDIO"])
+        self.assertEqual(gen["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Fola")
+
+    def test_parse_server_content_drops_tiny_zero_pcm(self) -> None:
+        zero_b64 = base64.b64encode(b"\x00\x00\x00\x00").decode("ascii")
+        pcm_raw = b"\x10\x20\x30\x40\x50\x60"
+        pcm_b64 = base64.b64encode(pcm_raw).decode("ascii")
+        msg = {
+            "serverContent": {
+                "inputTranscription": {"text": "敌人来了", "languageCode": "zh"},
+                "outputTranscription": {"text": "Enemy incoming"},
+                "modelTurn": {
+                    "parts": [
+                        {"inlineData": {"data": zero_b64}},
+                        {"inlineData": {"data": pcm_b64}},
+                    ]
+                },
+                "turnComplete": True,
+            }
+        }
+        in_t, out_t, audio, lang, done = parse_server_content(msg, want_audio=True)
+        self.assertEqual(in_t, "敌人来了")
+        self.assertEqual(out_t, "Enemy incoming")
+        self.assertEqual(audio, pcm_raw)
+        self.assertEqual(lang, "zh")
+        self.assertTrue(done)
+
+
+    def test_friendly_error_explains_1008_permission_denied(self) -> None:
+        secret = "FAKE_GEMINI_KEY_ABC"
+        c = GeminiLiveClient(secret)
+        msg = c._friendly_error(RuntimeError(f"received 1008 Permission denied for {secret}"))
+        self.assertNotIn(secret, msg)
+        self.assertIn("Gemini API", msg)
+        self.assertIn("[REDACTED]", msg)
 
 
 class TestHotkey(unittest.TestCase):

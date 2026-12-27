@@ -2,6 +2,36 @@
 
 所有日期均按 **Asia/Tokyo (UTC+9 / JST)** 记录。
 
+## [0.4.0] - 2026-12-27
+
+### Changed
+- **游戏预设精简为仅内置 `通用 (Generic)`**：移除界面中的游戏预设下拉框（`Hunt: Showdown 1896`、`战术射击 FPS`、`合作 / MMO`），统一内置通用术语。
+- **修复深色界面对比度与截断**：修复 Windows `clam` 主题下只读 `Combobox` 与 `Spinbox` 白底浅灰字难以辨认的问题，下拉弹出列表改为深色高对比度；将顶部提示文字独立换行完整显示，不再被截断。
+- **增强 Gemini `1008 Permission denied` 错误提示**：自检或连接遇到 `1008` / `Permission denied` 时自动脱敏并明确提示需填入允许调用 **Gemini API** 的密钥（不要填仅限 Translation/STT/TTS 三件套的 Key）。
+- 新增单元测试验证 `1008` 错误脱敏与提示文案。
+
+## [0.3.0] - 2026-12-27
+
+### Changed
+- **精简界面并全面切换至 Gemini Live API（`v1beta BidiGenerateContent` WebSocket）**：
+  - 默认接入 **`gemini-live-1`**，保留可选切换 **`gemini-4-live-translate`**；通过 `x-goog-api-key` 请求头传递 Gemini API Key（不出现在 URL 中），报错自动脱敏。
+  - **全球 70+ 语言全自动检测**：移除冗余的“亚服 4 语 / 欧服 4 语 / 8 语并行 / 单语选择 / STT 模型”下拉项，队友语音直接交由 Gemini Live 自动检测并翻译成目标语言字幕。
+  - 听译模式在 `gemini-live-1` 上使用纯 `TEXT` 响应模态（省音频输出额度且不盖脚步声）；说译模式使用 `AUDIO` 响应模态（默认音色 `Fola`，24 kHz PCM 输出至 VB-CABLE）并过滤 `<=4` 字节前导静音包。
+  - 新增 `gamelingo/gemini_live_client.py` 与 `websockets` 依赖。
+  - 界面内置 **一键测试 Gemini Live**（验证 WebSocket 握手与实时翻译）。
+- 保留 `gamelingo/gcp_client.py` 模块作为历史兼容库。
+
+## [0.2.0] - 2026-12-27
+
+### Added
+- 新增 **多语言自动检测**（基于 Google Cloud Speech-to-Text v1 `alternativeLanguageCodes` 与 Translation v2 自动源语言检测）：
+  - **默认 `auto:asia`（1+3 单次请求，1× STT 额度）**：主语言 `en-US` + 备选 `ja-JP`、`ko-KR`、`ru-RU`。
+  - **可选 `auto:8`（并行 2 路 STT，2× STT 额度）**：同时覆盖英语、日语、韩语、俄语、德语、法语、西班牙语、意大利语 8 种语言，按置信度择优并在单路异常时自动降级保留另一路结果。
+  - **可选 `auto:eu`（1+3 单次请求）**：德语、法语、西班牙语、意大利语。
+  - 单语下拉框补充 `意大利语 (it-IT)`。
+- 字幕浮窗与实时日志新增检测到的语言标签（如 `[听·JA]`、`[听·RU]`、`[听·DE]`、`[听·IT]`）。
+- 新增 5 项单元测试覆盖默认 1+3 配置、8 语并行择优、单路容错、意大利语支持与 Translation v2 省略 `source` 自动检测。
+
 ## [0.1.0] - 2026-12-27
 
 ### Added

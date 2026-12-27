@@ -29,69 +29,12 @@ GAME_PRESETS: dict[str, list[str]] = {
         "reload",
         "extract",
     ],
-    "Hunt: Showdown 1896": [
-        "bounty",
-        "boss compound",
-        "banish",
-        "extract",
-        "hunter",
-        "solo",
-        "trio",
-        "duo",
-        "revive",
-        "necro",
-        "choke bomb",
-        "concertina",
-        "dark sight",
-        "clue",
-        "meathead",
-        "immolator",
-        "hive",
-        "hellhound",
-        "roaming boss",
-        "Rotjaw",
-        "uppercut",
-        "Mosin",
-        "Sparks",
-        "Dolch",
-        "third party",
-    ],
-    "战术射击 FPS": [
-        "A site",
-        "B site",
-        "mid",
-        "plant",
-        "defuse",
-        "smoke",
-        "flash",
-        "molly",
-        "eco",
-        "save",
-        "peek",
-        "trade",
-        "clutch",
-        "tagged",
-        "behind",
-        "spawn",
-    ],
-    "合作 / MMO": [
-        "aggro",
-        "tank",
-        "healer",
-        "DPS",
-        "buff",
-        "debuff",
-        "cooldown",
-        "wipe",
-        "loot",
-        "boss phase",
-        "stack",
-        "spread out",
-        "interrupt",
-    ],
 }
 
 LISTEN_LANGUAGES: list[tuple[str, str]] = [
+    ("自动检测 · 1+3 推荐 (主英 + 日/韩/俄)", "auto:asia"),
+    ("自动检测 · 全部 8 语 (并行2路: 英/日/韩/俄/德/法/西/意)", "auto:8"),
+    ("自动检测 · 欧服 4 语 (德/法/西/意)", "auto:eu"),
     ("英语 (en-US)", "en-US"),
     ("英语 (en-GB)", "en-GB"),
     ("日语 (ja-JP)", "ja-JP"),
@@ -100,7 +43,31 @@ LISTEN_LANGUAGES: list[tuple[str, str]] = [
     ("德语 (de-DE)", "de-DE"),
     ("法语 (fr-FR)", "fr-FR"),
     ("西班牙语 (es-ES)", "es-ES"),
+    ("意大利语 (it-IT)", "it-IT"),
 ]
+
+# Cloud Speech-to-Text v1 allows 1 primary + up to 3 alternativeLanguageCodes per request (4 total).
+# auto:8 runs two 4-language groups in parallel via ThreadPoolExecutor so all 8 are auto-detected.
+AUTO_DETECT_GROUPS: dict[str, list[list[str]]] = {
+    "auto:8": [
+        ["en-US", "ja-JP", "ko-KR", "ru-RU"],
+        ["de-DE", "fr-FR", "es-ES", "it-IT"],
+    ],
+    "auto:asia": [["en-US", "ja-JP", "ko-KR", "ru-RU"]],
+    "auto:eu": [["de-DE", "fr-FR", "es-ES", "it-IT"]],
+}
+
+LANG_SHORT_LABELS: dict[str, str] = {
+    "en": "EN",
+    "ja": "JA",
+    "ko": "KO",
+    "ru": "RU",
+    "de": "DE",
+    "fr": "FR",
+    "es": "ES",
+    "it": "IT",
+    "zh": "ZH",
+}
 
 TARGET_LANGUAGES: list[tuple[str, str]] = [
     ("简体中文 (zh-CN)", "zh-CN"),
@@ -145,6 +112,20 @@ PTT_KEYS: list[str] = [
     "F10",
 ]
 
+BACKENDS: list[tuple[str, str]] = [
+    ("Gemini Live 1 (gemini-live-1 · 全语种/低延迟)", "gemini_live_1"),
+    ("Gemini 4 Live Translate (gemini-4-live-translate · 专用同传)", "gemini_live_translate"),
+    ("Google Cloud 三件套 (REST: STT + Translate + TTS)", "gcp"),
+]
+
+GEMINI_LIVE_VOICES: list[tuple[str, str]] = [
+    ("Fola (默认自然声)", "Fola"),
+    ("Kore (女声/清晰)", "Kore"),
+    ("Puck (男声/轻快)", "Puck"),
+    ("Charon (男声/沉稳)", "Charon"),
+    ("Aoede (女声/温和)", "Aoede"),
+]
+
 STT_MODELS: list[tuple[str, str]] = [
     ("default (兼容最好)", "default"),
     ("latest_short (短句低延迟)", "latest_short"),
@@ -167,13 +148,16 @@ def get_config_path() -> Path:
 class AppConfig:
     """Persisted user configuration for GameLingo."""
 
+    backend: str = "gemini_live_1"  # "gemini_live_1", "gemini_live_translate", or "gcp"
     gcp_api_key: str = ""
+    gemini_api_key: str = ""
+    gemini_voice_name: str = "Fola"
     stt_model: str = "default"
-    preset_name: str = "Hunt: Showdown 1896"
+    preset_name: str = "通用 (Generic)"
     custom_phrases: list[str] = field(default_factory=list)
 
     # Incoming: teammate voice -> subtitle overlay
-    listen_source_lang: str = "en-US"
+    listen_source_lang: str = "auto:asia"
     listen_target_lang: str = "zh-CN"
     loopback_device_name: str = ""
     vad_threshold: float = 0.015
@@ -203,13 +187,18 @@ class AppConfig:
     overlay_y: int | None = None
 
     def effective_api_key(self) -> str:
-        """Return API key from config or environment variable without logging it."""
+        """Return Google Cloud API key from config or environment variable without logging it."""
         env_key = os.environ.get("GOOGLE_CLOUD_API_KEY", "").strip()
         return self.gcp_api_key.strip() or env_key
 
+    def effective_gemini_api_key(self) -> str:
+        """Return Gemini API key from config or environment variable without logging it."""
+        env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        return self.gemini_api_key.strip() or env_key
+
     def effective_phrases(self) -> list[str]:
-        """Merge selected game preset phrases with custom user phrases (deduplicated)."""
-        base = GAME_PRESETS.get(self.preset_name, [])
+        """Merge generic game phrases with custom user phrases (deduplicated)."""
+        base = GAME_PRESETS.get("通用 (Generic)", [])
         seen: set[str] = set()
         merged: list[str] = []
         for item in list(base) + list(self.custom_phrases):

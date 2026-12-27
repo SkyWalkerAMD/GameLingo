@@ -35,7 +35,7 @@ jobs:
 
       - name: Build single-file executable
         run: |
-          pyinstaller --noconfirm --clean --windowed --onefile --name GameLingo --collect-all pyaudiowpatch main.py
+          pyinstaller --noconfirm --clean --windowed --onefile --name GameLingo --collect-all pyaudiowpatch --collect-all websockets main.py
 
       - name: Generate SHA-256 checksum
         shell: pwsh

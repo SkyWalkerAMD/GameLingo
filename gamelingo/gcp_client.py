@@ -11,6 +11,7 @@ import base64
 import html
 import io
 import wave
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,6 +24,13 @@ TTS_ENDPOINT = "https://texttospeech.googleapis.com/v1/text:synthesize"
 
 class GcpApiError(RuntimeError):
     """Sanitized Google Cloud API error that never leaks the API key."""
+
+
+@dataclass
+class TranscriptionResult:
+    text: str
+    language_code: str = ""
+    confidence: float = 0.0
 
 
 @dataclass
@@ -43,6 +51,8 @@ def normalize_translate_lang(bcp47: str) -> str:
     """Normalize BCP-47 speech codes to Cloud Translation v2 language codes."""
     code = (bcp47 or "").strip()
     lower = code.lower()
+    if not lower or lower.startswith("auto"):
+        return ""
     if lower in ("cmn-hans-cn", "zh-cn", "zh-hans", "zh-hans-cn", "zh"):
         return "zh-CN"
     if lower in ("cmn-hant-tw", "zh-tw", "zh-hant", "zh-hant-tw", "zh-hk"):
@@ -90,14 +100,30 @@ class GoogleCloudClient:
             raise GcpApiError("尚未填写 Google Cloud API Key。")
         return {"X-Goog-Api-Key": self._api_key}
 
-    def _post_json(self, url: str, payload: dict[str, Any], service_name: str) -> dict[str, Any]:
+    def _post_json(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        service_name: str,
+        *,
+        use_thread_safe_request: bool = False,
+    ) -> dict[str, Any]:
+        headers = {"Content-Type": "application/json; charset=utf-8", **self._headers()}
         try:
-            resp = self._session.post(
-                url,
-                headers=self._headers(),
-                json=payload,
-                timeout=self._timeout_s,
-            )
+            if use_thread_safe_request:
+                resp = requests.post(
+                    url,
+                    headers=headers,
+                    json=payload,
+                    timeout=self._timeout_s,
+                )
+            else:
+                resp = self._session.post(
+                    url,
+                    headers=headers,
+                    json=payload,
+                    timeout=self._timeout_s,
+                )
         except requests.RequestException as exc:
             msg = redact_secret(str(exc), self._api_key)
             raise GcpApiError(f"{service_name} 网络请求失败：{msg}") from None
@@ -120,22 +146,30 @@ class GoogleCloudClient:
             msg = resp.text[:300]
         return redact_secret(msg, self._api_key)
 
-    def transcribe(
+    def transcribe_with_details(
         self,
         pcm16_16k_bytes: bytes,
         language_code: str = "en-US",
+        alternative_language_codes: list[str] | None = None,
         phrases: list[str] | None = None,
         model: str = "default",
-    ) -> str:
-        """Transcribe 16 kHz mono LINEAR16 PCM audio into text."""
+        *,
+        thread_safe: bool = False,
+    ) -> TranscriptionResult:
+        """Transcribe 16 kHz mono LINEAR16 PCM audio, returning text, detected language, and confidence."""
         if not pcm16_16k_bytes:
-            return ""
+            return TranscriptionResult(text="")
         config: dict[str, Any] = {
             "encoding": "LINEAR16",
             "sampleRateHertz": 16000,
             "languageCode": language_code,
             "enableAutomaticPunctuation": True,
         }
+        if alternative_language_codes:
+            # Cloud STT v1 allows at most 3 alternativeLanguageCodes (4 total with languageCode).
+            alts = [c for c in alternative_language_codes if c and c != language_code][:3]
+            if alts:
+                config["alternativeLanguageCodes"] = alts
         if model and model != "default":
             config["model"] = model
         if phrases:
@@ -145,14 +179,131 @@ class GoogleCloudClient:
             "config": config,
             "audio": {"content": base64.b64encode(pcm16_16k_bytes).decode("ascii")},
         }
-        data = self._post_json(STT_ENDPOINT, payload, "Speech-to-Text")
+        data = self._post_json(
+            STT_ENDPOINT,
+            payload,
+            "Speech-to-Text",
+            use_thread_safe_request=thread_safe,
+        )
         results = data.get("results") or []
         parts: list[str] = []
+        confs: list[float] = []
+        detected_lang = ""
         for item in results:
             alts = item.get("alternatives") or []
             if alts and alts[0].get("transcript"):
                 parts.append(str(alts[0]["transcript"]).strip())
-        return " ".join(parts).strip()
+                if "confidence" in alts[0]:
+                    try:
+                        confs.append(float(alts[0]["confidence"]))
+                    except (TypeError, ValueError):
+                        pass
+                if not detected_lang and item.get("languageCode"):
+                    detected_lang = str(item["languageCode"]).strip()
+        text = " ".join(parts).strip()
+        avg_conf = (sum(confs) / len(confs)) if confs else (0.5 if text else 0.0)
+        return TranscriptionResult(
+            text=text,
+            language_code=detected_lang or language_code,
+            confidence=avg_conf,
+        )
+
+    def transcribe(
+        self,
+        pcm16_16k_bytes: bytes,
+        language_code: str = "en-US",
+        phrases: list[str] | None = None,
+        model: str = "default",
+    ) -> str:
+        """Transcribe 16 kHz mono LINEAR16 PCM audio into text."""
+        return self.transcribe_with_details(
+            pcm16_16k_bytes,
+            language_code=language_code,
+            phrases=phrases,
+            model=model,
+        ).text
+
+    def transcribe_auto(
+        self,
+        pcm16_16k_bytes: bytes,
+        language_groups: list[list[str]],
+        phrases: list[str] | None = None,
+        model: str = "default",
+    ) -> TranscriptionResult:
+        """Auto-detect across >4 languages by racing 4-language STT v1 groups in parallel."""
+        valid_groups = [g for g in language_groups if g]
+        if not pcm16_16k_bytes or not valid_groups:
+            return TranscriptionResult(text="")
+        if len(valid_groups) == 1:
+            g = valid_groups[0]
+            return self.transcribe_with_details(
+                pcm16_16k_bytes,
+                language_code=g[0],
+                alternative_language_codes=g[1:4],
+                phrases=phrases,
+                model=model,
+            )
+
+        candidates: list[TranscriptionResult] = []
+        errors: list[GcpApiError] = []
+        with ThreadPoolExecutor(max_workers=len(valid_groups)) as pool:
+            futs = [
+                pool.submit(
+                    self.transcribe_with_details,
+                    pcm16_16k_bytes,
+                    g[0],
+                    g[1:4],
+                    phrases,
+                    model,
+                    thread_safe=True,
+                )
+                for g in valid_groups
+            ]
+            for fut in as_completed(futs):
+                try:
+                    res = fut.result()
+                    if res.text:
+                        candidates.append(res)
+                except GcpApiError as exc:
+                    errors.append(exc)
+
+        if not candidates:
+            if errors and len(errors) == len(valid_groups):
+                raise errors[0]
+            return TranscriptionResult(text="")
+        candidates.sort(key=lambda r: (r.confidence, len(r.text)), reverse=True)
+        return candidates[0]
+
+    def translate_with_meta(
+        self,
+        text: str,
+        source_lang: str,
+        target_lang: str,
+    ) -> tuple[str, str]:
+        """Translate text via Cloud Translation v2, returning (translated_text, detected_source)."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return "", ""
+        src = normalize_translate_lang(source_lang)
+        tgt = normalize_translate_lang(target_lang)
+        if src and tgt and src.lower() == tgt.lower():
+            return cleaned, src
+
+        payload: dict[str, Any] = {
+            "q": cleaned,
+            "target": tgt,
+            "format": "text",
+        }
+        if src:
+            payload["source"] = src
+        data = self._post_json(TRANSLATE_ENDPOINT, payload, "Translation")
+        translations = (data.get("data") or {}).get("translations") or []
+        if not translations:
+            return "", src
+        item = translations[0]
+        translated = html.unescape(str(item.get("translatedText", ""))).strip()
+        detected = str(item.get("detectedSourceLanguage", "") or src).strip()
+        return translated, detected
 
     def translate(
         self,
@@ -161,25 +312,8 @@ class GoogleCloudClient:
         target_lang: str,
     ) -> str:
         """Translate text via Google Cloud Translation API v2."""
-        cleaned = (text or "").strip()
-        if not cleaned:
-            return ""
-        src = normalize_translate_lang(source_lang)
-        tgt = normalize_translate_lang(target_lang)
-        if src.lower() == tgt.lower():
-            return cleaned
-
-        payload = {
-            "q": cleaned,
-            "source": src,
-            "target": tgt,
-            "format": "text",
-        }
-        data = self._post_json(TRANSLATE_ENDPOINT, payload, "Translation")
-        translations = (data.get("data") or {}).get("translations") or []
-        if not translations:
-            return ""
-        return html.unescape(str(translations[0].get("translatedText", ""))).strip()
+        translated, _detected = self.translate_with_meta(text, source_lang, target_lang)
+        return translated
 
     def synthesize(
         self,

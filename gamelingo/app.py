@@ -1,4 +1,4 @@
-"""Main dark desktop control panel GUI for GameLingo."""
+"""Main dark desktop control panel GUI for GameLingo (Gemini Live 1, 70+ languages auto-detect)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from tkinter import messagebox, scrolledtext, ttk
 
 from . import __app_name__, __version__
 from .audio import (
-    AudioDevice,
     AudioDeviceList,
     AudioPlayer,
     LoopbackListener,
@@ -20,19 +19,23 @@ from .audio import (
     list_audio_devices,
 )
 from .config import (
-    GAME_PRESETS,
-    LISTEN_LANGUAGES,
+    GEMINI_LIVE_VOICES,
+    LANG_SHORT_LABELS,
     PTT_KEYS,
-    STT_MODELS,
     TARGET_LANGUAGES,
-    TTS_VOICES,
     AppConfig,
     load_config,
     save_config,
 )
-from .gcp_client import GcpApiError, GoogleCloudClient
+from .gcp_client import GcpApiError
+from .gemini_live_client import GeminiLiveClient
 from .hotkey import GlobalHotkeyWatcher
 from .overlay import SubtitleOverlay
+
+GEMINI_MODELS: list[tuple[str, str]] = [
+    ("Gemini Live 1 (gemini-live-1 · 默认)", "gemini-live-1"),
+    ("Gemini 4 Live Translate (gemini-4-live-translate · 专用同传)", "gemini-4-live-translate"),
+]
 
 
 def _label_to_code(pairs: list[tuple[str, str]], label: str, fallback: str) -> str:
@@ -50,11 +53,15 @@ def _code_to_label(pairs: list[tuple[str, str]], code: str) -> str:
 
 
 class GameLingoApp:
-    """Coordinates GUI, overlay, audio capture/playback, hotkey, and Google Cloud REST."""
+    """Coordinates streamlined Gemini Live GUI, overlay, WASAPI audio, and PTT hotkey."""
 
     def __init__(self) -> None:
         self.cfg: AppConfig = load_config()
-        self.client = GoogleCloudClient(self.cfg.effective_api_key())
+        model_id = self._resolve_model_from_cfg()
+        self.gemini_client = GeminiLiveClient(
+            api_key=self.cfg.effective_gemini_api_key(),
+            model=model_id,
+        )
         self.player = AudioPlayer()
         self.devices: AudioDeviceList = AudioDeviceList([], [], [])
 
@@ -82,14 +89,14 @@ class GameLingoApp:
         )
 
         self.root = tk.Tk()
-        self.root.title(f"{__app_name__} v{__version__} - 游戏实时双向同传 (Google Cloud)")
-        self.root.geometry("920x720")
-        self.root.minsize(820, 640)
+        self.root.title(f"{__app_name__} v{__version__} - Gemini Live 全球 70+ 语言实时双向同传")
+        self.root.geometry("920x700")
+        self.root.minsize(820, 620)
         self.root.configure(bg="#0b1120")
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self._setup_styles()
-        self._build_vars()
+        self._build_vars(model_id)
         self._build_ui()
 
         self.overlay = SubtitleOverlay(
@@ -110,7 +117,13 @@ class GameLingoApp:
         self._refresh_devices()
         self._hotkey_watcher.start()
         self._poll_ui_queue()
-        self._log("就绪。API Key 仅保存在本地 config.local.json（已加入 .gitignore，不会上传或打印）。")
+        self._log("就绪：已切换至 Gemini Live 精简模式（70+ 语种全自动检测，无需手动选源语言）。")
+        self._log("提示：请填写允许调用 Gemini API 的 Key（仅存本地 config.local.json，不会上传或打印）。")
+
+    def _resolve_model_from_cfg(self) -> str:
+        if self.cfg.backend == "gemini_live_translate":
+            return "gemini-4-live-translate"
+        return "gemini-live-1"
 
     def _setup_styles(self) -> None:
         style = ttk.Style(self.root)
@@ -128,6 +141,7 @@ class GameLingoApp:
         style.configure("TLabel", background=bg, foreground=fg)
         style.configure("Card.TLabel", background=card, foreground=fg)
         style.configure("Muted.TLabel", background=card, foreground="#94a3b8", font=("Microsoft YaHei UI", 8))
+        style.configure("Auto.TLabel", background=card, foreground="#38bdf8", font=("Microsoft YaHei UI", 9, "bold"))
         style.configure("Title.TLabel", background=bg, foreground="#f8fafc", font=("Microsoft YaHei UI", 14, "bold"))
         style.configure("Sub.TLabel", background=bg, foreground="#94a3b8", font=("Microsoft YaHei UI", 9))
         style.configure("TLabelframe", background=card, foreground="#7dd3fc", bordercolor="#1e293b")
@@ -140,15 +154,27 @@ class GameLingoApp:
         style.map("Danger.TButton", background=[("active", "#dc2626")])
         style.configure("TCheckbutton", background=card, foreground=fg)
         style.map("TCheckbutton", background=[("active", card)])
-        style.configure("TCombobox", fieldbackground="#0f172a", background="#1e293b", foreground="#f8fafc")
-        style.configure("TEntry", fieldbackground="#0f172a", foreground="#f8fafc")
+        style.configure("TCombobox", fieldbackground="#0f172a", background="#1e293b", foreground="#f8fafc", arrowcolor="#e2e8f0")
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", "#0f172a"), ("disabled", "#1e293b")],
+            foreground=[("readonly", "#f8fafc"), ("disabled", "#64748b")],
+            selectbackground=[("readonly", "#0284c7")],
+            selectforeground=[("readonly", "#f8fafc")],
+        )
+        style.configure("TEntry", fieldbackground="#0f172a", foreground="#f8fafc", insertcolor="#f8fafc")
+        style.configure("TSpinbox", fieldbackground="#0f172a", foreground="#f8fafc", background="#1e293b", arrowcolor="#e2e8f0")
         style.configure("Horizontal.TProgressbar", troughcolor="#1e293b", background="#38bdf8", thickness=10)
+        # Ensure combobox popup listbox also uses dark colors on Windows
+        self.root.option_add("*TCombobox*Listbox.background", "#0f172a")
+        self.root.option_add("*TCombobox*Listbox.foreground", "#f8fafc")
+        self.root.option_add("*TCombobox*Listbox.selectBackground", "#0284c7")
+        self.root.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
 
-    def _build_vars(self) -> None:
-        self.var_api_key = tk.StringVar(value=self.cfg.gcp_api_key)
-        self.var_stt_model = tk.StringVar(value=_code_to_label(STT_MODELS, self.cfg.stt_model))
+    def _build_vars(self, model_id: str) -> None:
+        self.var_gemini_key = tk.StringVar(value=self.cfg.gemini_api_key)
+        self.var_gemini_model = tk.StringVar(value=_code_to_label(GEMINI_MODELS, model_id))
         self.var_preset = tk.StringVar(value=self.cfg.preset_name)
-        self.var_listen_src = tk.StringVar(value=_code_to_label(LISTEN_LANGUAGES, self.cfg.listen_source_lang))
         self.var_listen_tgt = tk.StringVar(value=_code_to_label(TARGET_LANGUAGES, self.cfg.listen_target_lang))
         self.var_loopback = tk.StringVar(value=self.cfg.loopback_device_name)
         self.var_vad = tk.DoubleVar(value=self.cfg.vad_threshold)
@@ -157,8 +183,8 @@ class GameLingoApp:
         self.var_output = tk.StringVar(value=self.cfg.tts_output_device_name)
         self.var_ptt_key = tk.StringVar(value=self.cfg.ptt_key)
         self.var_ptt_mode = tk.StringVar(value=self.cfg.ptt_mode)
-        self.var_voice = tk.StringVar(value=_code_to_label(TTS_VOICES, self.cfg.tts_voice_name))
-        self.var_rate = tk.DoubleVar(value=self.cfg.tts_speaking_rate)
+        self.var_speak_tgt = tk.StringVar(value=_code_to_label(TARGET_LANGUAGES, self.cfg.speak_target_lang))
+        self.var_voice = tk.StringVar(value=_code_to_label(GEMINI_LIVE_VOICES, self.cfg.gemini_voice_name))
         self.var_overlay_on = tk.BooleanVar(value=self.cfg.overlay_enabled)
         self.var_overlay_lock = tk.BooleanVar(value=self.cfg.overlay_click_through)
         self.var_overlay_orig = tk.BooleanVar(value=self.cfg.overlay_show_original)
@@ -175,7 +201,7 @@ class GameLingoApp:
         ttk.Label(header, text=f"{__app_name__} v{__version__}", style="Title.TLabel").pack(side="left")
         ttk.Label(
             header,
-            text="  全游戏通用实时双向同传 · Google Cloud 三件套 (REST API Key)",
+            text="  全游戏实时双向同传 · Gemini Live (70+ 语言全自动检测)",
             style="Sub.TLabel",
         ).pack(side="left", pady=(4, 0))
         self.btn_refresh = ttk.Button(header, text="刷新音频设备", command=self._refresh_devices)
@@ -184,46 +210,48 @@ class GameLingoApp:
         # Main action bar
         actions = ttk.Frame(self.root, style="Card.TFrame", padding=10)
         actions.pack(fill="x", **pad)
-        self.btn_listen = ttk.Button(actions, text="▶ 启动听译 (英→中字幕)", style="Accent.TButton", command=self._toggle_listen)
+        self.btn_listen = ttk.Button(
+            actions, text="▶ 启动听译 (70+语→中文字幕)", style="Accent.TButton", command=self._toggle_listen
+        )
         self.btn_listen.pack(side="left", padx=(0, 8))
-        self.btn_speak = ttk.Button(actions, text="🎤 启用按键说译 (中→英语音)", style="Accent.TButton", command=self._toggle_speak)
+        self.btn_speak = ttk.Button(
+            actions, text="🎤 启用按键说译 (中文→目标语音)", style="Accent.TButton", command=self._toggle_speak
+        )
         self.btn_speak.pack(side="left", padx=(0, 8))
         ttk.Button(actions, text="保存配置", command=self._save_from_ui).pack(side="left", padx=(0, 8))
-        ttk.Button(actions, text="一键测试 API 三件套", command=self._run_api_self_test).pack(side="left", padx=(0, 8))
+        ttk.Button(actions, text="一键测试 Gemini Live", command=self._run_api_self_test).pack(side="left", padx=(0, 8))
         self.lbl_state = ttk.Label(actions, text="待机中", style="Muted.TLabel")
         self.lbl_state.pack(side="right")
 
-        # API & Preset Card
-        api_card = ttk.Labelframe(self.root, text="1. Google Cloud 凭据与游戏术语预设", padding=10)
+        # API & Model Card (generic preset fixed; no redundant game dropdown)
+        api_card = ttk.Labelframe(self.root, text="1. Gemini Live 凭据与模型（内置通用游戏术语）", padding=10)
         api_card.pack(fill="x", **pad)
         api_card.columnconfigure(1, weight=1)
 
-        ttk.Label(api_card, text="API Key:", style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
-        self.entry_key = ttk.Entry(api_card, textvariable=self.var_api_key, show="*")
-        self.entry_key.grid(row=0, column=1, sticky="ew", pady=3)
-        ttk.Checkbutton(api_card, text="显示", variable=self.var_show_key, command=self._toggle_key_visibility).grid(row=0, column=2, padx=(6, 12))
-        ttk.Label(api_card, text="游戏预设:", style="Card.TLabel").grid(row=0, column=3, sticky="w", padx=(0, 6))
-        ttk.Combobox(
-            api_card,
-            textvariable=self.var_preset,
-            values=list(GAME_PRESETS.keys()),
-            state="readonly",
-            width=22,
-        ).grid(row=0, column=4, sticky="e")
+        ttk.Label(api_card, text="Gemini Key:", style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
+        self.entry_key = ttk.Entry(api_card, textvariable=self.var_gemini_key, show="*")
+        self.entry_key.grid(row=0, column=1, columnspan=2, sticky="ew", pady=3)
+        ttk.Checkbutton(api_card, text="显示", variable=self.var_show_key, command=self._toggle_key_visibility).grid(row=0, column=3, padx=(8, 0))
 
-        ttk.Label(api_card, text="STT 模型:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        ttk.Label(api_card, text="Live 模型:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=(6, 0))
         ttk.Combobox(
             api_card,
-            textvariable=self.var_stt_model,
-            values=[x[0] for x in STT_MODELS],
+            textvariable=self.var_gemini_model,
+            values=[x[0] for x in GEMINI_MODELS],
             state="readonly",
-            width=26,
+            width=46,
         ).grid(row=1, column=1, sticky="w", pady=(6, 0))
         ttk.Label(
             api_card,
-            text="提示：请确保 GCP 项目已启用 Speech-to-Text、Translation、Text-to-Speech API。",
+            text="预设：通用 (Generic)",
+            style="Auto.TLabel",
+        ).grid(row=1, column=2, columnspan=2, sticky="e", pady=(6, 0))
+
+        ttk.Label(
+            api_card,
+            text="提示：请填入允许调用 Gemini API 的密钥（不要填仅限 Translation/STT/TTS 的 Key），密钥经 WebSocket Header 传输。",
             style="Muted.TLabel",
-        ).grid(row=1, column=2, columnspan=3, sticky="e", pady=(6, 0))
+        ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(6, 0))
 
         # Audio grid: Listen (left) + Speak (right)
         grid = ttk.Frame(self.root)
@@ -240,7 +268,7 @@ class GameLingoApp:
         self.cb_loopback.grid(row=0, column=1, sticky="ew", pady=3)
 
         ttk.Label(listen_card, text="队友语言:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=3)
-        ttk.Combobox(listen_card, textvariable=self.var_listen_src, values=[x[0] for x in LISTEN_LANGUAGES], state="readonly").grid(row=1, column=1, sticky="ew", pady=3)
+        ttk.Label(listen_card, text="全球 70+ 语言全自动检测（无需手动选择）", style="Auto.TLabel").grid(row=1, column=1, sticky="w", pady=3)
 
         ttk.Label(listen_card, text="字幕语言:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=3)
         ttk.Combobox(listen_card, textvariable=self.var_listen_tgt, values=[x[0] for x in TARGET_LANGUAGES], state="readonly").grid(row=2, column=1, sticky="ew", pady=3)
@@ -270,7 +298,7 @@ class GameLingoApp:
         self.pb_listen.grid(row=4, column=1, sticky="ew", pady=(6, 0))
 
         # Speak card
-        speak_card = ttk.Labelframe(grid, text="3. 回队友 (按键说中文 → 英文语音送入虚拟麦)", padding=10)
+        speak_card = ttk.Labelframe(grid, text="3. 回队友 (按键说话 → 译文语音送入虚拟麦)", padding=10)
         speak_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         speak_card.columnconfigure(1, weight=1)
 
@@ -278,7 +306,7 @@ class GameLingoApp:
         self.cb_mic = ttk.Combobox(speak_card, textvariable=self.var_mic, state="readonly")
         self.cb_mic.grid(row=0, column=1, sticky="ew", pady=3)
 
-        ttk.Label(speak_card, text="TTS 输出:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Label(speak_card, text="语音输出:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=3)
         self.cb_output = ttk.Combobox(speak_card, textvariable=self.var_output, state="readonly")
         self.cb_output.grid(row=1, column=1, sticky="ew", pady=3)
 
@@ -289,14 +317,17 @@ class GameLingoApp:
         ttk.Combobox(hk_row, textvariable=self.var_ptt_mode, values=["hold", "toggle"], state="readonly", width=8).pack(side="left", padx=(6, 0))
         ttk.Label(hk_row, text="(hold按住/toggle切换)", style="Muted.TLabel").pack(side="left", padx=(6, 0))
 
-        ttk.Label(speak_card, text="英文音色:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=3)
-        ttk.Combobox(speak_card, textvariable=self.var_voice, values=[x[0] for x in TTS_VOICES], state="readonly").grid(row=3, column=1, sticky="ew", pady=3)
+        ttk.Label(speak_card, text="目标/音色:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=3)
+        out_row = ttk.Frame(speak_card, style="Card.TFrame")
+        out_row.grid(row=3, column=1, sticky="ew", pady=3)
+        ttk.Combobox(out_row, textvariable=self.var_speak_tgt, values=[x[0] for x in TARGET_LANGUAGES], state="readonly", width=14).pack(side="left")
+        ttk.Combobox(out_row, textvariable=self.var_voice, values=[x[0] for x in GEMINI_LIVE_VOICES], state="readonly", width=16).pack(side="left", padx=(6, 0), fill="x", expand=True)
 
         ttk.Label(speak_card, text="麦电平:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=(6, 0))
         self.pb_mic = ttk.Progressbar(speak_card, orient="horizontal", mode="determinate", maximum=100)
         self.pb_mic.grid(row=4, column=1, sticky="ew", pady=(6, 0))
 
-        # Overlay & quick TTS test bar
+        # Overlay & quick test bar
         ov_card = ttk.Labelframe(self.root, text="4. 字幕浮窗与语音测试", padding=10)
         ov_card.pack(fill="x", **pad)
         row_ov = ttk.Frame(ov_card, style="Card.TFrame")
@@ -354,14 +385,15 @@ class GameLingoApp:
 
         has_cable = any("cable input" in n.lower() for n in out_names)
         if not has_cable:
-            self._log("[提示] 未检测到 VB-CABLE (CABLE Input)。听译可直接使用；如需把英文语音送进游戏麦，请安装 VB-CABLE。")
+            self._log("[提示] 未检测到 VB-CABLE (CABLE Input)。听译可直接使用；回队友语音需安装 VB-CABLE。")
         self._log(f"已刷新设备：回环 {len(lb_names)} 个，麦克风 {len(mic_names)} 个，输出 {len(out_names)} 个。")
 
     def _collect_config(self) -> AppConfig:
-        self.cfg.gcp_api_key = self.var_api_key.get().strip()
-        self.cfg.stt_model = _label_to_code(STT_MODELS, self.var_stt_model.get(), "default")
-        self.cfg.preset_name = self.var_preset.get()
-        self.cfg.listen_source_lang = _label_to_code(LISTEN_LANGUAGES, self.var_listen_src.get(), "en-US")
+        model_id = _label_to_code(GEMINI_MODELS, self.var_gemini_model.get(), "gemini-live-1")
+        self.cfg.backend = "gemini_live_translate" if model_id == "gemini-4-live-translate" else "gemini_live_1"
+        self.cfg.gemini_api_key = self.var_gemini_key.get().strip()
+        self.cfg.gemini_voice_name = _label_to_code(GEMINI_LIVE_VOICES, self.var_voice.get(), "Fola")
+        self.cfg.preset_name = "通用 (Generic)"
         self.cfg.listen_target_lang = _label_to_code(TARGET_LANGUAGES, self.var_listen_tgt.get(), "zh-CN")
         self.cfg.loopback_device_name = self.var_loopback.get()
         self.cfg.vad_threshold = float(self.var_vad.get())
@@ -370,13 +402,14 @@ class GameLingoApp:
         self.cfg.tts_output_device_name = self.var_output.get()
         self.cfg.ptt_key = self.var_ptt_key.get()
         self.cfg.ptt_mode = self.var_ptt_mode.get()
-        self.cfg.tts_voice_name = _label_to_code(TTS_VOICES, self.var_voice.get(), "en-US-Neural2-D")
-        self.cfg.tts_speaking_rate = float(self.var_rate.get())
+        self.cfg.speak_target_lang = _label_to_code(TARGET_LANGUAGES, self.var_speak_tgt.get(), "en")
         self.cfg.overlay_enabled = bool(self.var_overlay_on.get())
         self.cfg.overlay_click_through = bool(self.var_overlay_lock.get())
         self.cfg.overlay_show_original = bool(self.var_overlay_orig.get())
         self.cfg.overlay_font_size = int(self.var_overlay_font.get())
-        self.client.set_api_key(self.cfg.effective_api_key())
+
+        self.gemini_client.set_api_key(self.cfg.effective_gemini_api_key())
+        self.gemini_client.set_model(model_id)
         self._hotkey_watcher.update(self.cfg.ptt_key, self.cfg.ptt_mode)
         self._apply_vad_live()
         return self.cfg
@@ -415,8 +448,8 @@ class GameLingoApp:
 
     def _ensure_api_key(self) -> bool:
         self._collect_config()
-        if not self.cfg.effective_api_key():
-            messagebox.showwarning("缺少 API Key", "请先填写 Google Cloud API Key（或设置环境变量 GOOGLE_CLOUD_API_KEY）。")
+        if not self.cfg.effective_gemini_api_key():
+            messagebox.showwarning("缺少 Gemini API Key", "请先填写允许调用 Gemini API 的密钥（或设置环境变量 GEMINI_API_KEY）。")
             return False
         return True
 
@@ -426,7 +459,7 @@ class GameLingoApp:
                 self._listener.stop()
                 self._listener = None
             self._listening = False
-            self.btn_listen.configure(text="▶ 启动听译 (英→中字幕)", style="Accent.TButton")
+            self.btn_listen.configure(text="▶ 启动听译 (70+语→中文字幕)", style="Accent.TButton")
             self._update_status_badge()
             self._log("已停止听译。")
             return
@@ -449,14 +482,14 @@ class GameLingoApp:
         self._listening = True
         self.btn_listen.configure(text="■ 停止听译", style="Danger.TButton")
         self._update_status_badge()
-        self._log(f"开始监听：{dev.name}")
+        self._log(f"开始监听（70+ 语言全自动检测）：{dev.name}")
 
     def _toggle_speak(self) -> None:
         if self._speaking_enabled:
             self._speaking_enabled = False
             if self._mic_recorder.is_recording:
                 self._mic_recorder.stop()
-            self.btn_speak.configure(text="🎤 启用按键说译 (中→英语音)", style="Accent.TButton")
+            self.btn_speak.configure(text="🎤 启用按键说译 (中文→目标语音)", style="Accent.TButton")
             self._update_status_badge()
             self._log("已关闭按键说译。")
             return
@@ -466,7 +499,7 @@ class GameLingoApp:
         mic = find_device_by_name(self.devices.mics, self.var_mic.get())
         out = find_device_by_name(self.devices.outputs, self.var_output.get())
         if mic is None or out is None:
-            messagebox.showerror("音频设备不完整", "请选择物理麦克风和 TTS 输出设备（推荐 CABLE Input）。")
+            messagebox.showerror("音频设备不完整", "请选择物理麦克风和语音输出设备（推荐 CABLE Input）。")
             return
         self._speaking_enabled = True
         self.btn_speak.configure(text=f"■ 关闭说译 ({self.cfg.ptt_key})", style="Danger.TButton")
@@ -476,7 +509,7 @@ class GameLingoApp:
     def _update_status_badge(self) -> None:
         parts = []
         if self._listening:
-            parts.append("听译中")
+            parts.append("听译中(AUTO)")
         if self._speaking_enabled:
             parts.append(f"PTT:{self.cfg.ptt_key}")
         text = " | ".join(parts) if parts else "待机中"
@@ -491,22 +524,22 @@ class GameLingoApp:
 
     def _process_incoming_worker(self, pcm16k: bytes) -> None:
         try:
-            transcript = self.client.transcribe(
+            res = self.gemini_client.translate_incoming_audio(
                 pcm16k,
-                language_code=self.cfg.listen_source_lang,
-                phrases=self.cfg.effective_phrases(),
-                model=self.cfg.stt_model,
-            )
-            if not transcript:
-                return
-            translated = self.client.translate(
-                transcript,
-                source_lang=self.cfg.listen_source_lang,
                 target_lang=self.cfg.listen_target_lang,
+                phrases=self.cfg.effective_phrases(),
+                voice_name=self.cfg.gemini_voice_name,
             )
-            if translated:
-                self._ui_queue.put(("subtitle", ("in", transcript, translated)))
-                self._ui_queue.put(("log", f"[听] {transcript}  =>  {translated}"))
+            if not res.translated_text:
+                return
+            code = (res.detected_lang or "").split("-", 1)[0].lower()
+            short_tag = LANG_SHORT_LABELS.get(code, code.upper()[:2] if code else "AUTO")
+            log_lang = res.detected_lang or "auto"
+            self._ui_queue.put(("subtitle", ("in", res.original_text, res.translated_text, short_tag)))
+            if res.original_text:
+                self._ui_queue.put(("log", f"[听·{log_lang}] {res.original_text}  =>  {res.translated_text}"))
+            else:
+                self._ui_queue.put(("log", f"[听·{log_lang}] {res.translated_text}"))
         except GcpApiError as exc:
             self._ui_queue.put(("log", f"[听译错误] {exc}"))
 
@@ -531,37 +564,27 @@ class GameLingoApp:
     def _process_outgoing_worker(self, pcm16k: bytes) -> None:
         with self._busy_lock:
             try:
-                src_text = self.client.transcribe(
+                res = self.gemini_client.translate_outgoing_audio(
                     pcm16k,
-                    language_code=self.cfg.speak_source_lang,
-                    model="default",
+                    target_lang=self.cfg.speak_target_lang,
+                    voice_name=self.cfg.gemini_voice_name,
+                    phrases=self.cfg.effective_phrases(),
                 )
-                if not src_text:
-                    return
-                self._speak_and_log(src_text)
+                self._emit_outgoing_result(res.original_text, res.translated_text, res.audio_pcm24k)
             except GcpApiError as exc:
                 self._ui_queue.put(("log", f"[说译错误] {exc}"))
 
-    def _speak_and_log(self, chinese_text: str) -> None:
-        translated = self.client.translate(
-            chinese_text,
-            source_lang=self.cfg.speak_source_lang,
-            target_lang=self.cfg.speak_target_lang,
-        )
-        if not translated:
+    def _emit_outgoing_result(self, original: str, translated: str, pcm24k: bytes) -> None:
+        if translated or original:
+            self._ui_queue.put(("subtitle", ("out", original, translated or "(语音已发送)", "")))
+            self._ui_queue.put(("log", f"[说] {original or '(语音)'}  =>  {translated or '(语音已输出)'}"))
+        if not pcm24k:
             return
-        self._ui_queue.put(("subtitle", ("out", chinese_text, translated)))
-        self._ui_queue.put(("log", f"[说] {chinese_text}  =>  {translated}"))
         out = find_device_by_name(self.devices.outputs, self.cfg.tts_output_device_name)
         if out is None:
-            self._ui_queue.put(("log", "[提示] 未找到 TTS 输出设备，仅显示文字。"))
+            self._ui_queue.put(("log", "[提示] 未找到语音输出设备，仅显示文字。"))
             return
-        pcm, sr, _ch = self.client.synthesize(
-            translated,
-            voice_name=self.cfg.tts_voice_name,
-            speaking_rate=self.cfg.tts_speaking_rate,
-        )
-        self.player.play(pcm, sr, out)
+        self.player.play(pcm24k, 24000, out)
 
     def _run_tts_test(self) -> None:
         if not self._ensure_api_key():
@@ -569,28 +592,34 @@ class GameLingoApp:
         text = self.var_test_text.get().strip()
         if not text:
             return
-        self._log(f"正在测试翻译并播报：{text}")
+        self._log(f"正在通过 Gemini Live 测试翻译并播报：{text}")
         threading.Thread(target=self._test_tts_worker, args=(text,), daemon=True).start()
 
     def _test_tts_worker(self, text: str) -> None:
         try:
-            self._speak_and_log(text)
+            res = self.gemini_client.translate_text_to_audio(
+                text,
+                target_lang=self.cfg.speak_target_lang,
+                voice_name=self.cfg.gemini_voice_name,
+                phrases=self.cfg.effective_phrases(),
+            )
+            self._emit_outgoing_result(res.original_text or text, res.translated_text, res.audio_pcm24k)
         except GcpApiError as exc:
             self._ui_queue.put(("log", f"[播报测试错误] {exc}"))
 
     def _run_api_self_test(self) -> None:
         if not self._ensure_api_key():
             return
-        self._log("正在测试 Google Cloud 三件套 (Translate / TTS / STT)...")
+        model_id = self._resolve_model_from_cfg()
+        self._log(f"正在测试 {model_id} WebSocket 握手与实时翻译...")
         threading.Thread(target=self._api_self_test_worker, daemon=True).start()
 
     def _api_self_test_worker(self) -> None:
-        res = self.client.self_test()
-        self._ui_queue.put(("log", f"  Translation: {'✓' if res.translate_ok else '✗'} {res.translate_detail}"))
-        self._ui_queue.put(("log", f"  Text-to-Speech: {'✓' if res.tts_ok else '✗'} {res.tts_detail}"))
-        self._ui_queue.put(("log", f"  Speech-to-Text: {'✓' if res.stt_ok else '✗'} {res.stt_detail}"))
+        res = self.gemini_client.self_test()
+        self._ui_queue.put(("log", f"  WebSocket 连接: {'✓' if res.connect_ok else '✗'} {res.connect_detail}"))
+        self._ui_queue.put(("log", f"  实时翻译自检: {'✓' if res.translate_ok else '✗'} {res.translate_detail}"))
         if res.all_ok:
-            self._ui_queue.put(("log", "[成功] Google Cloud 三件套全部连通！"))
+            self._ui_queue.put(("log", "[成功] Gemini Live API 连通正常！"))
 
     def _log(self, msg: str) -> None:
         ts = datetime.datetime.now().strftime("%H:%M:%S")
@@ -608,8 +637,13 @@ class GameLingoApp:
                 if kind == "log":
                     self._log(str(payload))
                 elif kind == "subtitle":
-                    direction, orig, trans = payload  # type: ignore[misc]
-                    self.overlay.push_entry(direction, orig, trans)
+                    items = payload  # type: ignore[misc]
+                    if len(items) == 4:
+                        direction, orig, trans, lang_tag = items
+                    else:
+                        direction, orig, trans = items
+                        lang_tag = ""
+                    self.overlay.push_entry(direction, orig, trans, lang_tag)
                 elif kind == "listen_level":
                     val = min(100, int(float(payload) * 1400))  # type: ignore[arg-type]
                     self.pb_listen["value"] = val
@@ -633,7 +667,6 @@ class GameLingoApp:
             self._listener.stop()
         if self._mic_recorder.is_recording:
             self._mic_recorder.stop()
-        self.client.close()
         self.overlay.destroy()
         self.root.destroy()
 

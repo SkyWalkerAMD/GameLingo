@@ -35,6 +35,7 @@ $ArgsList = @(
     '--workpath', $WorkDir,
     '--specpath', $WorkDir,
     '--collect-all', 'pyaudiowpatch',
+    '--collect-all', 'websockets',
     (Join-Path $Root 'main.py')
 )
 
@@ -50,6 +51,7 @@ if ($OneFile) {
         '--workpath', $WorkDir,
         '--specpath', $WorkDir,
         '--collect-all', 'pyaudiowpatch',
+        '--collect-all', 'websockets',
         (Join-Path $Root 'main.py')
     )
 }
