@@ -1,9 +1,24 @@
-# VB-CABLE 安装与全游戏防回声路由指南（v0.5.0）
+# VB-CABLE 安装与全游戏防回声路由指南（v0.7.0）
 
-## 1. 为什么要装 VB-CABLE？
+## 1. 为什么要装 VB-CABLE？为什么叫 Input / Output？
 
 - **听队友（70+ 语种 → 中文语音播报 + 中文字幕）**：**不需要** VB-CABLE，直接走 Windows WASAPI 回环与耳机输出即可工作。
-- **回队友（你说中文 → 英文语音自动送进游戏麦克风）**：需要 **VB-CABLE** 提供虚拟麦克风 `CABLE Output`。
+- **回队友（你说中文 → 英文语音自动送进游戏麦克风）**：需要 **VB-CABLE** 作为一根“虚拟音频水管”，把 GameLingo 合成的英文送进游戏麦克风。
+
+> **为什么看起来像“反着”？其实没有反！**  
+> VB-Audio 是站在**虚拟音频线自己**的视角命名的：
+>
+> ```text
+> [你的真实耳机麦] ──► GameLingo ──(送入虚拟线)──► [CABLE Input 管道入口]
+>                                                          ║
+>                                                  VB-CABLE 虚拟音频线
+>                                                          ║
+> [队友听到英文] ◄── 游戏内语音 ◄──(游戏拾音设备)── [CABLE Output 管道出口]
+> ```
+>
+> - **`CABLE Input`** = 虚拟线的**入口**（在 Windows 里显示为“播放设备”），所以 **GameLingo → 送入虚拟线** 必须选它。
+> - **`CABLE Output`** = 虚拟线的**出口**（在 Windows 里显示为“录音/麦克风设备”），所以 **游戏内语音输入**（如《猎杀对决 1896》`聲音輸入裝置`、《战地 6》`輸入裝置`）只能看到且必须选它。
+> - *可选*：`CABLE Input` / `CABLE Output` 是 VB-Audio 驱动的默认系统名；如个人想改名，可在 Windows `Win+R` → 输入 `mmsys.cpl` → 分别右键“播放”里的 `CABLE Input` 和“录制”里的 `CABLE Output` → 属性中自行改名（但 GameLingo `v0.7.0` 已在界面改用无歧义标签 **`真实麦克风`** 与 **`送入虚拟线`** 并内置绿/黄/红实时链路校验，不改系统名也一眼能看清）。
 
 安装方法：下载 [VB-CABLE](https://vb-audio.com/Cable/) 解压到非 `C:` 盘，右键以管理员身份运行 `VBCABLE_Setup_x64.exe` 安装（安装后一般无需重启，点击 GameLingo 的 **刷新音频设备** 即可看到 `CABLE Input` / `CABLE Output`）。
 
@@ -16,9 +31,11 @@
 | **Windows 系统默认播放** | 默认输出 | `扬声器 (INZONE H9 II - Game)` | 游戏枪声/脚步 + 队友原声 |
 | **GameLingo → 听队友** | 回环设备 | `扬声器 (INZONE H9 II - Game) [Loopback]` | 捕获游戏里的队友语音 |
 | **GameLingo → 听队友** | 中文播报设备 | `头戴式耳机 (INZONE H9 II - Chat)` | 同一副耳机播放中文同传，**物理零回声** |
-| **GameLingo → 回队友** | 物理麦克风 | `耳机式麦克风 (INZONE H9 II - Chat)` | 按住 PTT 录制你说的话（**绝不选 `CABLE Output`**） |
-| **GameLingo → 回队友** | 虚拟麦输出 | `CABLE Input (VB-Audio Virtual Cable)` | 把翻译后的英文语音送入虚拟声卡 |
-| **游戏内语音设置** | 麦克风输入 | `CABLE Output (VB-Audio Virtual Cable)` | 队友听到翻译后的英文语音 |
+| **GameLingo → 回队友** | 真实麦克风 | `耳机式麦克风 (INZONE H9 II - Chat)` | 采集你嘴里说的话（**绝不选 `CABLE Output`**） |
+| **GameLingo → 回队友** | 送入虚拟线 | `CABLE Input (VB-Audio Virtual Cable)` | 把翻译后的英文语音**灌入虚拟线入口** |
+| **游戏内语音设置** | 游戏拾音设备 | `CABLE Output (VB-Audio Virtual Cable)` | 游戏从**虚拟线出口**读取英文发给队友 |
+
+> **游戏内麦克风模式建议**：在游戏语音设置中把麦克风设为 **连续 / 开启麦克风（Open Mic）**，开关语音统一交给 GameLingo 的 **按键切换 / 长按开关（`T` / `Y` / `MOUSE4` / `MOUSE5`）** 或 **自由麦** 控制，省去游戏与软件双重按键的麻烦。
 
 ## 3. 单通道耳机防自反馈说明
 
@@ -30,4 +47,4 @@
 
 - **枪声/环境音较多时**：适当把 **VAD 阈值** 调高到 `0.025 ~ 0.045`；若队友说话断句偏慢，把 **静音(ms)** 调到 `450 ~ 600`。
 - **独占全屏游戏看不到浮窗**：将游戏显示模式设为**无边框窗口（Borderless）**，或直接开 **耳机播报中文语音**（独占全屏下不受影响）。
-- **绝不要把 `CABLE Input` 设为 Windows 默认播放设备**，也不要把 `CABLE Output` 选进 GameLingo 的物理麦克风。
+- **绝对红线**：不要把 `CABLE Input` 设为 Windows 默认播放设备，也不要把 `CABLE Output` 选进 GameLingo 的 **真实麦克风**（`v0.7.0` 已内置自动拦截与红色告警）。

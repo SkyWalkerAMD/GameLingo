@@ -1,4 +1,11 @@
-"""Windows WASAPI loopback capture, microphone PTT recorder, and TTS playback."""
+"""Windows WASAPI loopback capture, microphone streaming/PTT, and thread-safe PortAudio engine.
+
+Thread-safety design:
+PortAudio's Pa_Initialize() / Pa_Terminate() are NOT thread-safe on Windows and will trigger
+`pa_front.c:233 Assertion failed: defaultOutputDevice < deviceCount` if multiple threads
+instantiate PyAudio concurrently. All PyAudio lifecycle and stream open/close calls therefore
+go through the single serialized `_PortAudioManager`.
+"""
 
 from __future__ import annotations
 
@@ -15,6 +22,78 @@ try:
     import pyaudiowpatch as pyaudio
 except ImportError:  # pragma: no cover - allows non-Windows unit testing
     pyaudio = None  # type: ignore[assignment]
+
+
+class _PortAudioManager:
+    """Process-wide serialized PyAudio singleton preventing Pa_Initialize/Pa_Terminate races."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._pa = None
+        self._open_streams: set[int] = set()
+
+    @property
+    def active_stream_count(self) -> int:
+        with self._lock:
+            return len(self._open_streams)
+
+    def open_stream(self, **kwargs):
+        if pyaudio is None:
+            raise RuntimeError("缺少 PyAudioWPatch 依赖。")
+        with self._lock:
+            if self._pa is None:
+                self._pa = pyaudio.PyAudio()
+            stream = self._pa.open(**kwargs)
+            self._open_streams.add(id(stream))
+            return stream
+
+    def close_stream(self, stream) -> None:
+        if stream is None:
+            return
+        with self._lock:
+            sid = id(stream)
+            if sid not in self._open_streams:
+                return
+            self._open_streams.discard(sid)
+            try:
+                stream.stop_stream()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    def enumerate_devices(self, *, force_reinit: bool = False) -> "AudioDeviceList":
+        if pyaudio is None:
+            return AudioDeviceList(loopbacks=[], mics=[], outputs=[])
+        with self._lock:
+            if force_reinit and not self._open_streams and self._pa is not None:
+                try:
+                    self._pa.terminate()
+                except Exception:
+                    pass
+                self._pa = None
+            if self._pa is None:
+                self._pa = pyaudio.PyAudio()
+            return _enumerate_from_pa(self._pa)
+
+    def shutdown(self) -> None:
+        with self._lock:
+            if self._pa is not None and not self._open_streams:
+                try:
+                    self._pa.terminate()
+                except Exception:
+                    pass
+                self._pa = None
+
+
+_PA_MANAGER = _PortAudioManager()
+
+
+def shutdown_audio_engine() -> None:
+    """Cleanly terminate the shared PortAudio instance on application exit."""
+    _PA_MANAGER.shutdown()
 
 
 @dataclass(frozen=True)
@@ -96,7 +175,6 @@ def prepare_output_pcm16(
     if ch == 2:
         samples_i16 = np.repeat(samples_i16[:, np.newaxis], 2, axis=1).reshape(-1)
     elif ch > 2:
-        # Place voice cleanly on Front-Left / Front-Right, keeping surround/LFE silent
         out = np.zeros((samples_i16.size, ch), dtype=np.int16)
         out[:, 0] = samples_i16
         out[:, 1] = samples_i16
@@ -116,7 +194,7 @@ def devices_share_endpoint(loopback_name: str, output_name: str) -> bool:
 
 
 class EchoGate:
-    """Thread-safe mute window preventing loopback capture from hearing its own TTS playback."""
+    """Thread-safe mute window preventing capture from hearing local playback."""
 
     def __init__(self, tail_s: float = 0.28) -> None:
         self._tail_s = max(0.0, float(tail_s))
@@ -140,69 +218,70 @@ class EchoGate:
             self._blocked_until = 0.0
 
 
-def list_audio_devices() -> AudioDeviceList:
-    """Enumerate WASAPI loopback, microphone, and playback devices."""
-    if pyaudio is None:
-        return AudioDeviceList(loopbacks=[], mics=[], outputs=[])
-
-    p = pyaudio.PyAudio()
+def _enumerate_from_pa(p) -> AudioDeviceList:
     try:
-        try:
-            wasapi_info = p.get_host_api_info_by_type(pyaudio.paWASAPI)
-            wasapi_idx = int(wasapi_info["index"])
-            default_out_idx = int(wasapi_info.get("defaultOutputDevice", -1))
-            default_in_idx = int(wasapi_info.get("defaultInputDevice", -1))
-        except OSError:
-            wasapi_idx = -1
-            default_out_idx = -1
-            default_in_idx = -1
+        wasapi_info = p.get_host_api_info_by_type(pyaudio.paWASAPI)
+        wasapi_idx = int(wasapi_info["index"])
+        default_out_idx = int(wasapi_info.get("defaultOutputDevice", -1))
+        default_in_idx = int(wasapi_info.get("defaultInputDevice", -1))
+    except OSError:
+        wasapi_idx = -1
+        default_out_idx = -1
+        default_in_idx = -1
 
-        loopbacks: list[AudioDevice] = []
-        mics: list[AudioDevice] = []
-        outputs: list[AudioDevice] = []
+    loopbacks: list[AudioDevice] = []
+    mics: list[AudioDevice] = []
+    outputs: list[AudioDevice] = []
 
-        for info in p.get_loopback_device_info_generator():
-            name = str(info.get("name", "")).strip()
-            max_in = int(info.get("maxInputChannels", 0))
-            rate = int(info.get("defaultSampleRate", 0))
-            if not name or name == "[Loopback]" or max_in <= 0 or rate <= 0:
-                continue
-            loopbacks.append(
-                AudioDevice(
-                    index=int(info["index"]),
-                    name=name,
-                    max_input_channels=max_in,
-                    max_output_channels=int(info["maxOutputChannels"]),
-                    default_sample_rate=rate,
-                    is_loopback=True,
-                )
-            )
-
-        for idx in range(p.get_device_count()):
-            info = p.get_device_info_by_index(idx)
-            if int(info.get("hostApi", -1)) != wasapi_idx and wasapi_idx != -1:
-                continue
-            if info.get("isLoopbackDevice", False):
-                continue
-            max_in = int(info.get("maxInputChannels", 0))
-            max_out = int(info.get("maxOutputChannels", 0))
-            dev = AudioDevice(
-                index=idx,
-                name=str(info["name"]),
+    for info in p.get_loopback_device_info_generator():
+        name = str(info.get("name", "")).strip()
+        max_in = int(info.get("maxInputChannels", 0))
+        rate = int(info.get("defaultSampleRate", 0))
+        if not name or name == "[Loopback]" or max_in <= 0 or rate <= 0:
+            continue
+        loopbacks.append(
+            AudioDevice(
+                index=int(info["index"]),
+                name=name,
                 max_input_channels=max_in,
-                max_output_channels=max_out,
-                default_sample_rate=int(info["defaultSampleRate"]),
-                is_loopback=False,
-                is_default=(idx == default_in_idx or idx == default_out_idx),
+                max_output_channels=int(info["maxOutputChannels"]),
+                default_sample_rate=rate,
+                is_loopback=True,
             )
-            if max_in > 0:
-                mics.append(dev)
-            if max_out > 0:
-                outputs.append(dev)
+        )
 
-        return AudioDeviceList(loopbacks=loopbacks, mics=mics, outputs=outputs)
-    finally:
-        p.terminate()
+    for idx in range(p.get_device_count()):
+        info = p.get_device_info_by_index(idx)
+        if int(info.get("hostApi", -1)) != wasapi_idx and wasapi_idx != -1:
+            continue
+        if info.get("isLoopbackDevice", False):
+            continue
+        max_in = int(info.get("maxInputChannels", 0))
+        max_out = int(info.get("maxOutputChannels", 0))
+        rate = int(info.get("defaultSampleRate", 0))
+        name = str(info.get("name", "")).strip()
+        if not name or rate <= 0:
+            continue
+        dev = AudioDevice(
+            index=idx,
+            name=name,
+            max_input_channels=max_in,
+            max_output_channels=max_out,
+            default_sample_rate=rate,
+            is_loopback=False,
+            is_default=(idx == default_in_idx or idx == default_out_idx),
+        )
+        if max_in > 0:
+            mics.append(dev)
+        if max_out > 0:
+            outputs.append(dev)
+
+    return AudioDeviceList(loopbacks=loopbacks, mics=mics, outputs=outputs)
+
+
+def list_audio_devices(*, force_reinit: bool = False) -> AudioDeviceList:
+    """Thread-safely enumerate WASAPI loopback, microphone, and playback devices."""
+    return _PA_MANAGER.enumerate_devices(force_reinit=force_reinit)
 
 
 def find_device_by_name(devices: list[AudioDevice], target_name: str) -> AudioDevice | None:
@@ -256,7 +335,6 @@ class VadSegmenter:
         self.max_frames = max(self.min_speech_frames + 1, int(max_utterance_s * 1000 / self.frame_ms))
 
     def feed(self, pcm16_16k_frame: bytes) -> bytes | None:
-        """Feed one ~50 ms mono 16 kHz PCM16 frame; return completed utterance bytes or None."""
         rms = pcm16_rms(pcm16_16k_frame)
         is_voiced = rms >= self.threshold
 
@@ -337,7 +415,6 @@ class StreamingVadSegmenter:
         self.max_frames = max(self.min_onset_frames + 2, int(max_utterance_s * 1000 / self.frame_ms))
 
     def feed(self, pcm16_16k_frame: bytes) -> list[tuple[str, bytes]]:
-        """Feed one ~50 ms frame; return list of ('chunk', bytes) and/or ('end', b'')."""
         rms = pcm16_rms(pcm16_16k_frame)
         is_voiced = rms >= self.threshold
         events: list[tuple[str, bytes]] = []
@@ -346,7 +423,6 @@ class StreamingVadSegmenter:
             if is_voiced:
                 self._pending.append(pcm16_16k_frame)
                 if len(self._pending) >= self.min_onset_frames:
-                    # Speech onset confirmed: flush pre-roll + pending voiced frames immediately
                     burst = b"".join(list(self._pre_roll) + self._pending)
                     self._pre_roll.clear()
                     self._pending.clear()
@@ -356,14 +432,12 @@ class StreamingVadSegmenter:
                     events.append(("chunk", burst))
             else:
                 if self._pending:
-                    # Single-frame click/pop rejected; roll back into pre-roll
                     for f in self._pending:
                         self._pre_roll.append(f)
                     self._pending.clear()
                 self._pre_roll.append(pcm16_16k_frame)
             return events
 
-        # Actively streaming speech
         events.append(("chunk", pcm16_16k_frame))
         self._sent_frames += 1
         if is_voiced:
@@ -434,16 +508,37 @@ class StreamingLoopbackListener:
         if pyaudio is None:
             self._on_error("缺少 PyAudioWPatch，无法捕获 WASAPI 回环音频。")
             return
-
-        p = pyaudio.PyAudio()
         stream = None
         was_blocked = False
+        frame_bytes_16k = 1600  # 50 ms at 16 kHz, 16-bit mono PCM
+        silent_frame_16k = bytes(frame_bytes_16k)
+        buf_16k = bytearray()
+
+        def _process_frame(frame_16k: bytes) -> None:
+            nonlocal was_blocked
+            gate = self._echo_gate
+            if gate is not None and gate.is_blocked():
+                if not was_blocked:
+                    for kind, _data in self._segmenter.flush():
+                        if kind == "end":
+                            self._on_end()
+                    was_blocked = True
+                self._on_level(0.0)
+                return
+            was_blocked = False
+            self._on_level(pcm16_rms(frame_16k))
+            for kind, data in self._segmenter.feed(frame_16k):
+                if kind == "chunk":
+                    self._on_chunk(data)
+                elif kind == "end":
+                    self._on_end()
+
         try:
             src_rate = max(8000, self._device.default_sample_rate)
             src_ch = max(1, min(8, self._device.max_input_channels))
-            chunk_frames = max(256, int(src_rate * 0.05))  # 50 ms
+            chunk_frames = max(256, int(src_rate * 0.05))
 
-            stream = p.open(
+            stream = _PA_MANAGER.open_stream(
                 format=pyaudio.paInt16,
                 channels=src_ch,
                 rate=src_rate,
@@ -452,31 +547,54 @@ class StreamingLoopbackListener:
                 input_device_index=self._device.index,
             )
 
+            last_tick_t = time.monotonic()
             while not self._stop_event.is_set():
+                try:
+                    avail = int(stream.get_read_available())
+                except OSError as exc:
+                    if not self._stop_event.is_set():
+                        self._on_error(f"回环状态读取中断：{exc}")
+                    break
+
+                if avail < chunk_frames:
+                    time.sleep(0.015)
+                    now = time.monotonic()
+                    if (now - last_tick_t) >= 0.05:
+                        last_tick_t = now
+                        if avail > 0:
+                            try:
+                                raw = stream.read(avail, exception_on_overflow=False)
+                            except OSError:
+                                raw = b""
+                            if raw:
+                                buf_16k.extend(downmix_and_resample_pcm16(raw, src_rate, src_ch, 16000))
+                        if len(buf_16k) >= frame_bytes_16k:
+                            frame = bytes(buf_16k[:frame_bytes_16k])
+                            del buf_16k[:frame_bytes_16k]
+                            _process_frame(frame)
+                        else:
+                            # WASAPI loopback pauses delivery when endpoint is silent;
+                            # feed a 50 ms silent tick so VAD flushes cleanly and stop() never hangs.
+                            buf_16k.clear()
+                            _process_frame(silent_frame_16k)
+                    continue
+
+                last_tick_t = time.monotonic()
                 try:
                     raw = stream.read(chunk_frames, exception_on_overflow=False)
                 except OSError as exc:
                     if not self._stop_event.is_set():
                         self._on_error(f"回环读取中断：{exc}")
                     break
-                gate = self._echo_gate
-                if gate is not None and gate.is_blocked():
-                    if not was_blocked:
-                        for kind, _data in self._segmenter.flush():
-                            if kind == "end":
-                                self._on_end()
-                        was_blocked = True
-                    self._on_level(0.0)
-                    continue
-                was_blocked = False
 
                 pcm16k = downmix_and_resample_pcm16(raw, src_rate, src_ch, 16000)
-                self._on_level(pcm16_rms(pcm16k))
-                for kind, data in self._segmenter.feed(pcm16k):
-                    if kind == "chunk":
-                        self._on_chunk(data)
-                    elif kind == "end":
-                        self._on_end()
+                if not pcm16k:
+                    continue
+                buf_16k.extend(pcm16k)
+                while len(buf_16k) >= frame_bytes_16k and not self._stop_event.is_set():
+                    frame = bytes(buf_16k[:frame_bytes_16k])
+                    del buf_16k[:frame_bytes_16k]
+                    _process_frame(frame)
 
             for kind, _data in self._segmenter.flush():
                 if kind == "end":
@@ -485,99 +603,11 @@ class StreamingLoopbackListener:
             self._on_error(f"启动回环捕获失败：{exc}")
         finally:
             self._on_level(0.0)
-            if stream is not None:
-                try:
-                    stream.stop_stream()
-                    stream.close()
-                except Exception:
-                    pass
-            p.terminate()
-
-
-class LoopbackListener:
-    """Background WASAPI loopback capture emitting VAD-segmented 16 kHz mono PCM16."""
-
-    def __init__(
-        self,
-        device: AudioDevice,
-        segmenter: VadSegmenter,
-        on_utterance: Callable[[bytes], None],
-        on_level: Callable[[float], None],
-        on_error: Callable[[str], None],
-    ) -> None:
-        self._device = device
-        self._segmenter = segmenter
-        self._on_utterance = on_utterance
-        self._on_level = on_level
-        self._on_error = on_error
-        self._stop_event = threading.Event()
-        self._thread: threading.Thread | None = None
-
-    def start(self) -> None:
-        if self._thread and self._thread.is_alive():
-            return
-        self._stop_event.clear()
-        self._thread = threading.Thread(target=self._run, name="GameLingo-Loopback", daemon=True)
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop_event.set()
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=2.0)
-        self._thread = None
-
-    def _run(self) -> None:
-        if pyaudio is None:
-            self._on_error("缺少 PyAudioWPatch，无法捕获 WASAPI 回环音频。")
-            return
-
-        p = pyaudio.PyAudio()
-        stream = None
-        try:
-            src_rate = max(8000, self._device.default_sample_rate)
-            src_ch = max(1, min(8, self._device.max_input_channels))
-            chunk_frames = max(256, int(src_rate * 0.05))  # 50 ms
-
-            stream = p.open(
-                format=pyaudio.paInt16,
-                channels=src_ch,
-                rate=src_rate,
-                frames_per_buffer=chunk_frames,
-                input=True,
-                input_device_index=self._device.index,
-            )
-
-            while not self._stop_event.is_set():
-                try:
-                    raw = stream.read(chunk_frames, exception_on_overflow=False)
-                except OSError as exc:
-                    if not self._stop_event.is_set():
-                        self._on_error(f"回环读取中断：{exc}")
-                    break
-                pcm16k = downmix_and_resample_pcm16(raw, src_rate, src_ch, 16000)
-                self._on_level(pcm16_rms(pcm16k))
-                utterance = self._segmenter.feed(pcm16k)
-                if utterance:
-                    self._on_utterance(utterance)
-
-            tail = self._segmenter.flush()
-            if tail:
-                self._on_utterance(tail)
-        except Exception as exc:
-            self._on_error(f"启动回环捕获失败：{exc}")
-        finally:
-            self._on_level(0.0)
-            if stream is not None:
-                try:
-                    stream.stop_stream()
-                    stream.close()
-                except Exception:
-                    pass
-            p.terminate()
+            _PA_MANAGER.close_stream(stream)
 
 
 class StreamingMicListener:
-    """Continuous physical microphone capture with streaming VAD for Open Mic (自由麦) mode."""
+    """Continuous physical microphone capture with streaming VAD for Open Mic / Toggle mode."""
 
     def __init__(
         self,
@@ -617,18 +647,16 @@ class StreamingMicListener:
 
     def _run(self) -> None:
         if pyaudio is None:
-            self._on_error("缺少 PyAudioWPatch，无法启动自由麦采集。")
+            self._on_error("缺少 PyAudioWPatch，无法启动麦克风采集。")
             return
-
-        p = pyaudio.PyAudio()
         stream = None
         was_blocked = False
         try:
             src_rate = max(8000, self._device.default_sample_rate)
             src_ch = max(1, min(2, self._device.max_input_channels))
-            chunk_frames = max(256, int(src_rate * 0.05))  # 50 ms
+            chunk_frames = max(256, int(src_rate * 0.05))
 
-            stream = p.open(
+            stream = _PA_MANAGER.open_stream(
                 format=pyaudio.paInt16,
                 channels=src_ch,
                 rate=src_rate,
@@ -642,7 +670,7 @@ class StreamingMicListener:
                     raw = stream.read(chunk_frames, exception_on_overflow=False)
                 except OSError as exc:
                     if not self._stop_event.is_set():
-                        self._on_error(f"自由麦读取中断：{exc}")
+                        self._on_error(f"麦克风读取中断：{exc}")
                     break
                 gate = self._echo_gate
                 if gate is not None and gate.is_blocked():
@@ -667,20 +695,179 @@ class StreamingMicListener:
                 if kind == "end":
                     self._on_end()
         except Exception as exc:
-            self._on_error(f"启动自由麦失败：{exc}")
+            self._on_error(f"启动麦克风失败：{exc}")
         finally:
             self._on_level(0.0)
-            if stream is not None:
-                try:
-                    stream.stop_stream()
-                    stream.close()
-                except Exception:
-                    pass
-            p.terminate()
+            _PA_MANAGER.close_stream(stream)
+
+
+class LivePttMicStreamer:
+    """Streams physical mic PCM16k live directly into a persistent session while a Hold hotkey is pressed."""
+
+    def __init__(
+        self,
+        on_chunk: Callable[[bytes], None],
+        on_end: Callable[[int], None],
+        on_level: Callable[[float], None],
+        on_error: Callable[[str], None],
+    ) -> None:
+        self._on_chunk = on_chunk
+        self._on_end = on_end
+        self._on_level = on_level
+        self._on_error = on_error
+        self._recording = False
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._sent_bytes = 0
+
+    @property
+    def is_recording(self) -> bool:
+        return self._recording
+
+    def start(self, device: AudioDevice) -> None:
+        with self._lock:
+            if self._recording:
+                return
+            self._recording = True
+            self._sent_bytes = 0
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._run, args=(device,), name="GameLingo-LivePTT", daemon=True
+            )
+            self._thread.start()
+
+    def stop(self) -> int:
+        with self._lock:
+            if not self._recording:
+                return 0
+            self._stop_event.set()
+            thread = self._thread
+        if thread and thread.is_alive():
+            thread.join(timeout=2.0)
+        with self._lock:
+            self._recording = False
+            self._thread = None
+            total = self._sent_bytes
+        self._on_level(0.0)
+        return total
+
+    def _run(self, device: AudioDevice) -> None:
+        if pyaudio is None:
+            self._on_error("缺少 PyAudioWPatch，无法录制麦克风。")
+            return
+        stream = None
+        try:
+            src_rate = max(8000, device.default_sample_rate)
+            src_ch = max(1, min(2, device.max_input_channels))
+            chunk_frames = max(256, int(src_rate * 0.05))
+            stream = _PA_MANAGER.open_stream(
+                format=pyaudio.paInt16,
+                channels=src_ch,
+                rate=src_rate,
+                frames_per_buffer=chunk_frames,
+                input=True,
+                input_device_index=device.index,
+            )
+            start_t = time.monotonic()
+            # Buffer the first 100 ms (3200 bytes) before streaming so accidental tiny taps
+            # never send dangling fragments without audioStreamEnd.
+            min_onset_bytes = 3200
+            onset_buf = bytearray()
+            streaming_started = False
+            while not self._stop_event.is_set() and (time.monotonic() - start_t) < 15.0:
+                raw = stream.read(chunk_frames, exception_on_overflow=False)
+                pcm16k = downmix_and_resample_pcm16(raw, src_rate, src_ch, 16000)
+                self._on_level(pcm16_rms(pcm16k))
+                if not pcm16k:
+                    continue
+                if not streaming_started:
+                    onset_buf.extend(pcm16k)
+                    if len(onset_buf) >= min_onset_bytes:
+                        streaming_started = True
+                        burst = bytes(onset_buf)
+                        onset_buf.clear()
+                        self._sent_bytes += len(burst)
+                        self._on_chunk(burst)
+                else:
+                    self._sent_bytes += len(pcm16k)
+                    self._on_chunk(pcm16k)
+        except Exception as exc:
+            self._on_error(f"长按录音失败：{exc}")
+        finally:
+            _PA_MANAGER.close_stream(stream)
+            self._on_level(0.0)
+            self._on_end(self._sent_bytes)
+
+
+class LoopbackListener:
+    """Legacy batch WASAPI loopback capture (retained for compatibility)."""
+
+    def __init__(
+        self,
+        device: AudioDevice,
+        segmenter: VadSegmenter,
+        on_utterance: Callable[[bytes], None],
+        on_level: Callable[[float], None],
+        on_error: Callable[[str], None],
+    ) -> None:
+        self._device = device
+        self._segmenter = segmenter
+        self._on_utterance = on_utterance
+        self._on_level = on_level
+        self._on_error = on_error
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run, name="GameLingo-Loopback", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+
+    def _run(self) -> None:
+        if pyaudio is None:
+            self._on_error("缺少 PyAudioWPatch，无法捕获 WASAPI 回环音频。")
+            return
+        stream = None
+        try:
+            src_rate = max(8000, self._device.default_sample_rate)
+            src_ch = max(1, min(8, self._device.max_input_channels))
+            chunk_frames = max(256, int(src_rate * 0.05))
+            stream = _PA_MANAGER.open_stream(
+                format=pyaudio.paInt16,
+                channels=src_ch,
+                rate=src_rate,
+                frames_per_buffer=chunk_frames,
+                input=True,
+                input_device_index=self._device.index,
+            )
+            while not self._stop_event.is_set():
+                raw = stream.read(chunk_frames, exception_on_overflow=False)
+                pcm16k = downmix_and_resample_pcm16(raw, src_rate, src_ch, 16000)
+                self._on_level(pcm16_rms(pcm16k))
+                utterance = self._segmenter.feed(pcm16k)
+                if utterance:
+                    self._on_utterance(utterance)
+            tail = self._segmenter.flush()
+            if tail:
+                self._on_utterance(tail)
+        except Exception as exc:
+            self._on_error(f"启动回环捕获失败：{exc}")
+        finally:
+            self._on_level(0.0)
+            _PA_MANAGER.close_stream(stream)
 
 
 class MicPttRecorder:
-    """On-demand physical microphone recorder for Push-to-Talk."""
+    """On-demand physical microphone recorder (retained for compatibility)."""
 
     def __init__(
         self,
@@ -731,13 +918,12 @@ class MicPttRecorder:
         if pyaudio is None:
             self._on_error("缺少 PyAudioWPatch，无法录制麦克风。")
             return
-        p = pyaudio.PyAudio()
         stream = None
         try:
             src_rate = max(8000, device.default_sample_rate)
             src_ch = max(1, min(2, device.max_input_channels))
             chunk_frames = max(256, int(src_rate * 0.05))
-            stream = p.open(
+            stream = _PA_MANAGER.open_stream(
                 format=pyaudio.paInt16,
                 channels=src_ch,
                 rate=src_rate,
@@ -754,17 +940,11 @@ class MicPttRecorder:
         except Exception as exc:
             self._on_error(f"麦克风录音失败：{exc}")
         finally:
-            if stream is not None:
-                try:
-                    stream.stop_stream()
-                    stream.close()
-                except Exception:
-                    pass
-            p.terminate()
+            _PA_MANAGER.close_stream(stream)
 
 
 class AudioPlayer:
-    """Thread-safe serialized PCM16 playback to VB-CABLE or any selected output device."""
+    """Thread-safe serialized PCM16 playback using the shared PortAudio manager."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -779,13 +959,12 @@ class AudioPlayer:
         if not mono_pcm16 or pyaudio is None:
             return
         with self._lock:
-            p = pyaudio.PyAudio()
             stream = None
             try:
                 dst_rate = max(8000, device.default_sample_rate)
                 dst_ch = max(1, min(8, device.max_output_channels))
                 payload = prepare_output_pcm16(mono_pcm16, src_rate, dst_rate, dst_ch, gain=gain)
-                stream = p.open(
+                stream = _PA_MANAGER.open_stream(
                     format=pyaudio.paInt16,
                     channels=dst_ch,
                     rate=dst_rate,
@@ -795,17 +974,11 @@ class AudioPlayer:
                 stream.write(payload)
                 time.sleep(0.05)
             finally:
-                if stream is not None:
-                    try:
-                        stream.stop_stream()
-                        stream.close()
-                    except Exception:
-                        pass
-                p.terminate()
+                _PA_MANAGER.close_stream(stream)
 
 
 class StreamingAudioPlayer:
-    """Low-latency chunked PCM16 streaming player for simultaneous voice output."""
+    """Low-latency chunked PCM16 streaming player using the shared PortAudio manager."""
 
     def __init__(
         self,
@@ -869,7 +1042,6 @@ class StreamingAudioPlayer:
     def _run(self) -> None:
         if pyaudio is None:
             return
-        p = pyaudio.PyAudio()
         stream = None
         active_dev_idx: int | None = None
         active_rate = 48000
@@ -878,13 +1050,8 @@ class StreamingAudioPlayer:
 
         def close_stream() -> None:
             nonlocal stream, active_dev_idx, active_gate
-            if stream is not None:
-                try:
-                    stream.stop_stream()
-                    stream.close()
-                except Exception:
-                    pass
-                stream = None
+            _PA_MANAGER.close_stream(stream)
+            stream = None
             active_dev_idx = None
             if active_gate is not None:
                 active_gate.set_playing(False)
@@ -922,7 +1089,7 @@ class StreamingAudioPlayer:
                         close_stream()
                         active_rate = max(8000, dev.default_sample_rate)
                         active_ch = max(1, min(8, dev.max_output_channels))
-                        stream = p.open(
+                        stream = _PA_MANAGER.open_stream(
                             format=pyaudio.paInt16,
                             channels=active_ch,
                             rate=active_rate,
@@ -946,7 +1113,6 @@ class StreamingAudioPlayer:
                 except Exception as exc:
                     close_stream()
                     if self._on_error:
-                        self._on_error(f"中文语音播报失败：{exc}")
+                        self._on_error(f"语音播报失败：{exc}")
         finally:
             close_stream()
-            p.terminate()

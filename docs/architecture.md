@@ -1,6 +1,6 @@
-# GameLingo 架构说明（v0.5.0）
+# GameLingo 架构说明（v0.7.0）
 
-GameLingo 是面向 Windows 的全游戏通用实时双向语音同传桌面工具。`v0.5.0` 采用 **Gemini Live API（`v1beta BidiGenerateContent` 持久 WebSocket 长连接）**，默认模型为 **`gemini-live-1`**（支持全球 70+ 语言全自动检测，可选切换 `gemini-4-live-translate`）。
+GameLingo 是面向 Windows 的全游戏通用实时双向语音同传桌面工具。`v0.7.0` 采用 **Gemini Live API（`v1beta BidiGenerateContent` 双向持久 WebSocket 长连接）** 与进程级序列化 `_PortAudioManager` 音频引擎，默认模型为 **`gemini-live-1`**（支持全球 70+ 语言全自动检测，可选切换 `gemini-4-live-translate`）。
 
 ## 整体数据流
 
@@ -17,13 +17,14 @@ GameLingo 是面向 Windows 的全游戏通用实时双向语音同传桌面工�
         ├──► 24 kHz 中文语音 PCM 流 ──► StreamingAudioPlayer ──► 耳机播报通道 (如 INZONE H9 II - Chat)
         └──► 译文 + 原文转写 ─────────► 透明置顶鼠标穿透字幕浮窗 + 日志
 
-[回队友 / 按键说话 → 目标语言语音进游戏麦]
-  物理麦克风 (如 耳机式麦克风 INZONE H9 II - Chat)
-        │  全局热键 (Win32 GetAsyncKeyState, hold / toggle)
+[回队友 / 切换·长按·自由麦 → 目标语言语音送入虚拟线]
+  真实麦克风 (如 耳机式麦克风 INZONE H9 II - Chat)
+        │  全局热键 (12 ms GetAsyncKeyState: T / Y / MOUSE4 / MOUSE5, toggle / hold / open_mic)
+        │  StreamingMicListener (Toggle/OpenMic) 或 LivePttMicStreamer (Hold 直连长连接)
         ▼
-  16 kHz Mono PCM16 ──► Gemini Live (AUDIO 输出, 默认 Fola)
+  16 kHz Mono PCM16 ──► 持久 WebSocket Gemini Live (AUDIO 输出, 默认 Fola)
         ▼
-  24 kHz 语音重采样至输出设备格式 ──► CABLE Input (VB-CABLE) ──► 游戏语音输入选 CABLE Output
+  24 kHz 译文流式播报 ──► [送入虚拟线: CABLE Input] ══▶ [游戏拾音: CABLE Output] ──► 队友听到译文
 ```
 
 ## 长连接省流与低延迟策略
@@ -32,7 +33,12 @@ GameLingo 是面向 Windows 的全游戏通用实时双向语音同传桌面工�
 - **静音待机省流**：连续 100 秒无语音时主动关闭空闲连接（避开服务端 120 秒空闲断连 `1008`，且零静音 token 消耗）；下次检测到语音时立刻重连并完整发送已缓冲的预录音段。
 - **自动会话轮换**：累计完成 12 轮对话或收到服务端 `GoAway` 信号时，在句间无缝轮换新会话，防止长对话上下文膨胀拉高输入 token 账单。
 
-## 双通道物理隔离与防自反馈门控
+## 线程安全音频引擎（`_PortAudioManager`）
+
+- Windows 下的 PortAudio `Pa_Initialize()` / `Pa_Terminate()` 非线程安全；并发创建多个 `PyAudio()` 实例会触发 `pa_front.c:233` 断言崩溃。
+- `gamelingo/audio.py` 将所有 `PyAudio` 初始化、WASAPI 设备枚举与流开关收敛至单一互斥锁保护的 `_PortAudioManager` 单例，并跟踪活动流句柄，确保有流运行时绝不触发 `terminate()`，彻底消除多线程竞态。
+
+## 双通道物理隔离与路由防呆校验
 
 - 对于双通道耳机（如 Sony INZONE H9 II 的 `Game` 与 `Chat`）：回环捕获 `Game [Loopback]`、中文语音播报到 `Chat`，用户在同一副耳机里同时听到游戏声与中文同传，物理零回声。
 - 若用户将回环与中文播报设为同一播放设备，程序自动开启 **`EchoGate`**，在中文语音播放期间及结束后 280 ms 暂停回环送音，杜绝自触发死循环。

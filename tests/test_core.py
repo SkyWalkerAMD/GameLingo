@@ -12,18 +12,35 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
+import threading
 import time
-from gamelingo.app import choose_default_listen_output
+from gamelingo.app import (
+    choose_default_listen_output,
+    choose_default_loopback,
+    choose_default_mic,
+    choose_default_virtual_cable_input,
+    validate_speak_routing,
+)
 from gamelingo.audio import (
     EchoGate,
     StreamingVadSegmenter,
     VadSegmenter,
+    _PortAudioManager,
     devices_share_endpoint,
     downmix_and_resample_pcm16,
     pcm16_rms,
     prepare_output_pcm16,
 )
-from gamelingo.config import AUTO_DETECT_GROUPS, LISTEN_LANGUAGES, AppConfig, load_config, save_config
+from gamelingo.config import (
+    AUTO_DETECT_GROUPS,
+    HOTKEY_SCOPES,
+    LISTEN_LANGUAGES,
+    PTT_KEYS,
+    SPEAK_MODES,
+    AppConfig,
+    load_config,
+    save_config,
+)
 from gamelingo.gcp_client import (
     GcpApiError,
     GoogleCloudClient,
@@ -221,6 +238,119 @@ class TestAudioUtils(unittest.TestCase):
         half = prepare_output_pcm16(loud, 24000, 24000, 1, gain=0.5)
         self.assertAlmostEqual(pcm16_rms(half), pcm16_rms(loud) * 0.5, places=2)
 
+    def test_routing_defaults_and_validation(self) -> None:
+        self.assertEqual(
+            choose_default_loopback([
+                "CABLE Input (VB-Audio Virtual Cable) [Loopback]",
+                "头戴式耳机 (INZONE H9 II - Chat) [Loopback]",
+                "扬声器 (INZONE H9 II - Game) [Loopback]",
+            ]),
+            "扬声器 (INZONE H9 II - Game) [Loopback]",
+        )
+        self.assertEqual(
+            choose_default_mic([
+                "CABLE Output (VB-Audio Virtual Cable)",
+                "耳机式麦克风 (INZONE H9 II - Chat)",
+            ]),
+            "耳机式麦克风 (INZONE H9 II - Chat)",
+        )
+        self.assertEqual(
+            choose_default_virtual_cable_input([
+                "Digital Audio (S/PDIF) (High Definition Audio Device)",
+                "CABLE In 16ch (VB-Audio Virtual Cable)",
+                "CABLE Input (VB-Audio Virtual Cable)",
+            ]),
+            "CABLE Input (VB-Audio Virtual Cable)",
+        )
+        self.assertEqual(
+            validate_speak_routing(
+                "耳机式麦克风 (INZONE H9 II - Chat)",
+                "CABLE Input (VB-Audio Virtual Cable)",
+            )[0],
+            "good",
+        )
+        self.assertEqual(
+            validate_speak_routing(
+                "CABLE Output (VB-Audio Virtual Cable)",
+                "CABLE Input (VB-Audio Virtual Cable)",
+            )[0],
+            "error",
+        )
+        self.assertEqual(
+            validate_speak_routing(
+                "耳机式麦克风 (INZONE H9 II - Chat)",
+                "CABLE In 16ch (VB-Audio Virtual Cable)",
+            )[0],
+            "warn",
+        )
+        self.assertEqual(
+            validate_speak_routing(
+                "耳机式麦克风 (INZONE H9 II - Chat)",
+                "Digital Audio (S/PDIF) (High Definition Audio Device)",
+            )[0],
+            "warn",
+        )
+
+    def test_portaudio_manager_serializes_concurrent_streams_and_double_close(self) -> None:
+        mgr = _PortAudioManager()
+        terminated = []
+
+        class FakeStream:
+            def stop_stream(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        class FakePa:
+            def open(self, **_kwargs):
+                return FakeStream()
+
+            def terminate(self) -> None:
+                terminated.append(1)
+
+            def get_host_api_info_by_type(self, _t):
+                return {"index": 0, "defaultOutputDevice": -1, "defaultInputDevice": -1}
+
+            def get_loopback_device_info_generator(self):
+                return iter([])
+
+            def get_device_count(self) -> int:
+                return 0
+
+        fake_mod = MagicMock()
+        fake_mod.PyAudio.side_effect = lambda: FakePa()
+        fake_mod.paWASAPI = 13
+
+        with patch("gamelingo.audio.pyaudio", fake_mod):
+            errors: list[Exception] = []
+
+            def worker() -> None:
+                try:
+                    for _ in range(10):
+                        s = mgr.open_stream(output=True)
+                        # Must not terminate while stream is open
+                        mgr.enumerate_devices(force_reinit=True)
+                        mgr.close_stream(s)
+                        # Idempotent double-close must not underflow
+                        mgr.close_stream(s)
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker) for _ in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(mgr.active_stream_count, 0)
+            self.assertEqual(len(terminated), 0)
+            mgr.enumerate_devices(force_reinit=True)
+            self.assertEqual(len(terminated), 1)
+            mgr.shutdown()
+            self.assertEqual(len(terminated), 2)
+
 
 class TestGcpClient(unittest.TestCase):
     def test_normalize_translate_lang(self) -> None:
@@ -411,12 +541,18 @@ class TestGeminiLiveClient(unittest.TestCase):
 
 class TestHotkey(unittest.TestCase):
     def test_resolve_vk_code(self) -> None:
-        self.assertEqual(resolve_vk_code("v"), 0x56)
+        self.assertEqual(PTT_KEYS, ["T", "Y", "MOUSE4", "MOUSE5"])
+        self.assertEqual([c for _, c in SPEAK_MODES], ["toggle", "hold", "open_mic"])
+        self.assertEqual([c for _, c in HOTKEY_SCOPES], ["speak_only", "all_voice"])
+        self.assertEqual(resolve_vk_code("t"), 0x54)
+        self.assertEqual(resolve_vk_code("y"), 0x59)
         self.assertEqual(resolve_vk_code("MOUSE4"), 0x05)
         self.assertEqual(resolve_vk_code("MOUSE5"), 0x06)
         self.assertEqual(resolve_vk_code("VK_0x06"), 0x06)
         self.assertEqual(resolve_vk_code("F8"), 0x77)
-        self.assertEqual(resolve_vk_code("UNKNOWN"), 0x56)
+        self.assertEqual(resolve_vk_code("UNKNOWN"), 0x54)
+        self.assertEqual(format_vk_name(0x54), "T")
+        self.assertEqual(format_vk_name(0x59), "Y")
         self.assertEqual(format_vk_name(0x05), "MOUSE4")
         self.assertEqual(format_vk_name(0x06), "MOUSE5")
         self.assertEqual(format_vk_name(0xA4), "VK_0xA4")

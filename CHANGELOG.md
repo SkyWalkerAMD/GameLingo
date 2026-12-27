@@ -2,6 +2,25 @@
 
 所有日期均按 **Asia/Tokyo (UTC+9 / JST)** 记录。
 
+## [0.7.0] - 2026-12-27
+
+### Fixed
+- **彻底修复启动时 PortAudio `pa_front.c:233` C++ 运行时断言崩溃与设备刷新为 0 的问题**：
+  - 引入进程级序列化 `_PortAudioManager` 单例并追踪活动流集合，所有 `PyAudio()` 初始化、WASAPI 设备枚举与流开关严格互斥，彻底消除多线程并发调用 `Pa_Initialize()` / `Pa_Terminate()` 导致的竞态崩溃。
+  - 将 `StreamingLoopbackListener` 升级为 `get_read_available()` 非阻塞轮询 + 50 ms 静音心跳，兼容 8 声道 WASAPI 回环并修复游戏完全静音时停止挂起与尾句延迟断句的问题。
+  - 修复异常空设备列表时 `_collect_config()` 误将本地 `config.local.json` 中已保存的设备名清空覆盖的隐患。
+
+### Changed & Added
+- **消除 VB-CABLE “输出选 Input / 输入选 Output”命名歧义并新增实时链路防呆校验**：
+  - 界面将 `物理麦克风` / `虚拟麦输出` 改为更直观无歧义的 **`真实麦克风`** 与 **`送入虚拟线`**，并在卡片底部实时显示管道状态（绿色 `✓ 链路正常：送入 CABLE Input ══▶ 游戏内麦选 CABLE Output`；未选 `CABLE Input` 提示黄色警告；误将 `CABLE Output` 选为真实麦克风时标红并自动拦截防回声死循环）。
+  - 优化默认设备自动挑选策略（回环与真实麦均优先跳过 VB-CABLE，送入虚拟线优先精准匹配 `CABLE Input` 而非 `CABLE In 16ch` 或 `S/PDIF`）。
+  - 更新 [docs/vb-cable-and-audio-routing.md](docs/vb-cable-and-audio-routing.md) 补充虚拟线管道示意图与原理说明。
+- **全局热键升级（精准锁定候选 `T` / `Y` / `MOUSE4` / `MOUSE5`）**：
+  - 支持 **按键切换开关 (Toggle：按一下开/再按一下关)**、**按键长按开关 (Hold：按住开/松开关)** 与 **自由麦常开 (Open Mic)** 三种模式。
+  - 新增 **热键作用范围** 选项：`仅控制回队友语音` 或 `控制全部语音 (听译+回队友)`。
+  - 长按模式升级为 `LivePttMicStreamer` 直连持久 WebSocket（亚秒级出声，并内置 100 ms 起音防误触缓冲），且待机状态下按下热键即可直接触发，无需先点开启按钮。
+  - 轮询间隔提升至 12 ms 并结合 `0x8000 | 0x0001` 边沿防抖检测，新增 **热键提示音**（高滴=开 / 低滴=关）与非管理员启动提示。
+
 ## [0.6.0] - 2026-12-27
 
 ### Added

@@ -89,33 +89,21 @@ TTS_VOICES: list[tuple[str, str]] = [
 ]
 
 SPEAK_MODES: list[tuple[str, str]] = [
-    ("自由麦 (说话自动发)", "open_mic"),
-    ("按住说话 (PTT)", "hold"),
-    ("按键开关 (PTT)", "toggle"),
+    ("按键切换开关 (按一下开/再按关)", "toggle"),
+    ("按键长按开关 (按住开/松开关)", "hold"),
+    ("自由麦常开 (始终自动发)", "open_mic"),
+]
+
+HOTKEY_SCOPES: list[tuple[str, str]] = [
+    ("仅控制回队友语音", "speak_only"),
+    ("控制全部语音 (听译+回队友)", "all_voice"),
 ]
 
 PTT_KEYS: list[str] = [
-    "V",
-    "B",
-    "G",
     "T",
-    "N",
-    "X",
-    "Z",
-    "CAPSLOCK",
-    "RALT",
-    "RCTRL",
+    "Y",
     "MOUSE4",
     "MOUSE5",
-    "F1",
-    "F2",
-    "F3",
-    "F4",
-    "F6",
-    "F7",
-    "F8",
-    "F9",
-    "F10",
 ]
 
 BACKENDS: list[tuple[str, str]] = [
@@ -179,8 +167,10 @@ class AppConfig:
     speak_target_lang: str = "en"
     mic_device_name: str = ""
     tts_output_device_name: str = ""
-    ptt_key: str = "MOUSE5"
-    ptt_mode: str = "open_mic"  # "open_mic", "hold", or "toggle"
+    ptt_key: str = "T"
+    ptt_mode: str = "toggle"  # "toggle", "hold", or "open_mic"
+    hotkey_scope: str = "speak_only"  # "speak_only" or "all_voice"
+    hotkey_beep: bool = True
     mic_vad_threshold: float = 0.022
     mic_silence_ms: int = 600
     speak_duck_during_listen: bool = True
