@@ -1,0 +1,646 @@
+"""Main dark desktop control panel GUI for GameLingo."""
+
+from __future__ import annotations
+
+import datetime
+import queue
+import threading
+import tkinter as tk
+from tkinter import messagebox, scrolledtext, ttk
+
+from . import __app_name__, __version__
+from .audio import (
+    AudioDevice,
+    AudioDeviceList,
+    AudioPlayer,
+    LoopbackListener,
+    MicPttRecorder,
+    VadSegmenter,
+    find_device_by_name,
+    list_audio_devices,
+)
+from .config import (
+    GAME_PRESETS,
+    LISTEN_LANGUAGES,
+    PTT_KEYS,
+    STT_MODELS,
+    TARGET_LANGUAGES,
+    TTS_VOICES,
+    AppConfig,
+    load_config,
+    save_config,
+)
+from .gcp_client import GcpApiError, GoogleCloudClient
+from .hotkey import GlobalHotkeyWatcher
+from .overlay import SubtitleOverlay
+
+
+def _label_to_code(pairs: list[tuple[str, str]], label: str, fallback: str) -> str:
+    for lbl, code in pairs:
+        if lbl == label or code == label:
+            return code
+    return fallback
+
+
+def _code_to_label(pairs: list[tuple[str, str]], code: str) -> str:
+    for lbl, c in pairs:
+        if c == code:
+            return lbl
+    return pairs[0][0]
+
+
+class GameLingoApp:
+    """Coordinates GUI, overlay, audio capture/playback, hotkey, and Google Cloud REST."""
+
+    def __init__(self) -> None:
+        self.cfg: AppConfig = load_config()
+        self.client = GoogleCloudClient(self.cfg.effective_api_key())
+        self.player = AudioPlayer()
+        self.devices: AudioDeviceList = AudioDeviceList([], [], [])
+
+        self._ui_queue: queue.Queue[tuple[str, object]] = queue.Queue()
+        self._listener: LoopbackListener | None = None
+        self._listening = False
+        self._speaking_enabled = False
+        self._shutting_down = False
+        self._busy_lock = threading.Lock()
+        self._segmenter = VadSegmenter(
+            threshold=self.cfg.vad_threshold,
+            silence_ms=self.cfg.silence_ms,
+            min_speech_ms=self.cfg.min_speech_ms,
+            max_utterance_s=self.cfg.max_utterance_s,
+        )
+        self._mic_recorder = MicPttRecorder(
+            on_level=lambda lvl: self._ui_queue.put(("mic_level", lvl)),
+            on_error=lambda msg: self._ui_queue.put(("log", f"[错误] {msg}")),
+        )
+        self._hotkey_watcher = GlobalHotkeyWatcher(
+            key_name=self.cfg.ptt_key,
+            mode=self.cfg.ptt_mode,
+            on_start=self._on_ptt_start,
+            on_stop=self._on_ptt_stop,
+        )
+
+        self.root = tk.Tk()
+        self.root.title(f"{__app_name__} v{__version__} - 游戏实时双向同传 (Google Cloud)")
+        self.root.geometry("920x720")
+        self.root.minsize(820, 640)
+        self.root.configure(bg="#0b1120")
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        self._setup_styles()
+        self._build_vars()
+        self._build_ui()
+
+        self.overlay = SubtitleOverlay(
+            self.root,
+            opacity=self.cfg.overlay_opacity,
+            font_size=self.cfg.overlay_font_size,
+            max_lines=self.cfg.overlay_max_lines,
+            show_original=self.cfg.overlay_show_original,
+            click_through=self.cfg.overlay_click_through,
+            auto_clear_s=self.cfg.overlay_auto_clear_s,
+            x=self.cfg.overlay_x,
+            y=self.cfg.overlay_y,
+            on_position_change=self._on_overlay_moved,
+        )
+        if not self.cfg.overlay_enabled:
+            self.overlay.set_visible(False)
+
+        self._refresh_devices()
+        self._hotkey_watcher.start()
+        self._poll_ui_queue()
+        self._log("就绪。API Key 仅保存在本地 config.local.json（已加入 .gitignore，不会上传或打印）。")
+
+    def _setup_styles(self) -> None:
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        bg = "#0b1120"
+        card = "#111827"
+        fg = "#e5e7eb"
+        accent = "#0ea5e9"
+        style.configure(".", background=bg, foreground=fg, font=("Microsoft YaHei UI", 9))
+        style.configure("TFrame", background=bg)
+        style.configure("Card.TFrame", background=card)
+        style.configure("TLabel", background=bg, foreground=fg)
+        style.configure("Card.TLabel", background=card, foreground=fg)
+        style.configure("Muted.TLabel", background=card, foreground="#94a3b8", font=("Microsoft YaHei UI", 8))
+        style.configure("Title.TLabel", background=bg, foreground="#f8fafc", font=("Microsoft YaHei UI", 14, "bold"))
+        style.configure("Sub.TLabel", background=bg, foreground="#94a3b8", font=("Microsoft YaHei UI", 9))
+        style.configure("TLabelframe", background=card, foreground="#7dd3fc", bordercolor="#1e293b")
+        style.configure("TLabelframe.Label", background=card, foreground="#7dd3fc", font=("Microsoft YaHei UI", 9, "bold"))
+        style.configure("TButton", background="#1e293b", foreground="#f8fafc", padding=(10, 5), borderwidth=0)
+        style.map("TButton", background=[("active", "#334155")])
+        style.configure("Accent.TButton", background=accent, foreground="#082f49", font=("Microsoft YaHei UI", 9, "bold"))
+        style.map("Accent.TButton", background=[("active", "#38bdf8")])
+        style.configure("Danger.TButton", background="#b91c1c", foreground="#fef2f2", font=("Microsoft YaHei UI", 9, "bold"))
+        style.map("Danger.TButton", background=[("active", "#dc2626")])
+        style.configure("TCheckbutton", background=card, foreground=fg)
+        style.map("TCheckbutton", background=[("active", card)])
+        style.configure("TCombobox", fieldbackground="#0f172a", background="#1e293b", foreground="#f8fafc")
+        style.configure("TEntry", fieldbackground="#0f172a", foreground="#f8fafc")
+        style.configure("Horizontal.TProgressbar", troughcolor="#1e293b", background="#38bdf8", thickness=10)
+
+    def _build_vars(self) -> None:
+        self.var_api_key = tk.StringVar(value=self.cfg.gcp_api_key)
+        self.var_stt_model = tk.StringVar(value=_code_to_label(STT_MODELS, self.cfg.stt_model))
+        self.var_preset = tk.StringVar(value=self.cfg.preset_name)
+        self.var_listen_src = tk.StringVar(value=_code_to_label(LISTEN_LANGUAGES, self.cfg.listen_source_lang))
+        self.var_listen_tgt = tk.StringVar(value=_code_to_label(TARGET_LANGUAGES, self.cfg.listen_target_lang))
+        self.var_loopback = tk.StringVar(value=self.cfg.loopback_device_name)
+        self.var_vad = tk.DoubleVar(value=self.cfg.vad_threshold)
+        self.var_silence_ms = tk.IntVar(value=self.cfg.silence_ms)
+        self.var_mic = tk.StringVar(value=self.cfg.mic_device_name)
+        self.var_output = tk.StringVar(value=self.cfg.tts_output_device_name)
+        self.var_ptt_key = tk.StringVar(value=self.cfg.ptt_key)
+        self.var_ptt_mode = tk.StringVar(value=self.cfg.ptt_mode)
+        self.var_voice = tk.StringVar(value=_code_to_label(TTS_VOICES, self.cfg.tts_voice_name))
+        self.var_rate = tk.DoubleVar(value=self.cfg.tts_speaking_rate)
+        self.var_overlay_on = tk.BooleanVar(value=self.cfg.overlay_enabled)
+        self.var_overlay_lock = tk.BooleanVar(value=self.cfg.overlay_click_through)
+        self.var_overlay_orig = tk.BooleanVar(value=self.cfg.overlay_show_original)
+        self.var_overlay_font = tk.IntVar(value=self.cfg.overlay_font_size)
+        self.var_test_text = tk.StringVar(value="我看到两个人正在房区里，小心左边。")
+        self.var_show_key = tk.BooleanVar(value=False)
+
+    def _build_ui(self) -> None:
+        pad = {"padx": 14, "pady": 6}
+
+        # Header
+        header = ttk.Frame(self.root)
+        header.pack(fill="x", padx=14, pady=(12, 6))
+        ttk.Label(header, text=f"{__app_name__} v{__version__}", style="Title.TLabel").pack(side="left")
+        ttk.Label(
+            header,
+            text="  全游戏通用实时双向同传 · Google Cloud 三件套 (REST API Key)",
+            style="Sub.TLabel",
+        ).pack(side="left", pady=(4, 0))
+        self.btn_refresh = ttk.Button(header, text="刷新音频设备", command=self._refresh_devices)
+        self.btn_refresh.pack(side="right")
+
+        # Main action bar
+        actions = ttk.Frame(self.root, style="Card.TFrame", padding=10)
+        actions.pack(fill="x", **pad)
+        self.btn_listen = ttk.Button(actions, text="▶ 启动听译 (英→中字幕)", style="Accent.TButton", command=self._toggle_listen)
+        self.btn_listen.pack(side="left", padx=(0, 8))
+        self.btn_speak = ttk.Button(actions, text="🎤 启用按键说译 (中→英语音)", style="Accent.TButton", command=self._toggle_speak)
+        self.btn_speak.pack(side="left", padx=(0, 8))
+        ttk.Button(actions, text="保存配置", command=self._save_from_ui).pack(side="left", padx=(0, 8))
+        ttk.Button(actions, text="一键测试 API 三件套", command=self._run_api_self_test).pack(side="left", padx=(0, 8))
+        self.lbl_state = ttk.Label(actions, text="待机中", style="Muted.TLabel")
+        self.lbl_state.pack(side="right")
+
+        # API & Preset Card
+        api_card = ttk.Labelframe(self.root, text="1. Google Cloud 凭据与游戏术语预设", padding=10)
+        api_card.pack(fill="x", **pad)
+        api_card.columnconfigure(1, weight=1)
+
+        ttk.Label(api_card, text="API Key:", style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
+        self.entry_key = ttk.Entry(api_card, textvariable=self.var_api_key, show="*")
+        self.entry_key.grid(row=0, column=1, sticky="ew", pady=3)
+        ttk.Checkbutton(api_card, text="显示", variable=self.var_show_key, command=self._toggle_key_visibility).grid(row=0, column=2, padx=(6, 12))
+        ttk.Label(api_card, text="游戏预设:", style="Card.TLabel").grid(row=0, column=3, sticky="w", padx=(0, 6))
+        ttk.Combobox(
+            api_card,
+            textvariable=self.var_preset,
+            values=list(GAME_PRESETS.keys()),
+            state="readonly",
+            width=22,
+        ).grid(row=0, column=4, sticky="e")
+
+        ttk.Label(api_card, text="STT 模型:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        ttk.Combobox(
+            api_card,
+            textvariable=self.var_stt_model,
+            values=[x[0] for x in STT_MODELS],
+            state="readonly",
+            width=26,
+        ).grid(row=1, column=1, sticky="w", pady=(6, 0))
+        ttk.Label(
+            api_card,
+            text="提示：请确保 GCP 项目已启用 Speech-to-Text、Translation、Text-to-Speech API。",
+            style="Muted.TLabel",
+        ).grid(row=1, column=2, columnspan=3, sticky="e", pady=(6, 0))
+
+        # Audio grid: Listen (left) + Speak (right)
+        grid = ttk.Frame(self.root)
+        grid.pack(fill="x", padx=14, pady=4)
+        grid.columnconfigure(0, weight=1)
+        grid.columnconfigure(1, weight=1)
+
+        listen_card = ttk.Labelframe(grid, text="2. 听队友 (WASAPI 回环 → 中文字幕浮窗)", padding=10)
+        listen_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        listen_card.columnconfigure(1, weight=1)
+
+        ttk.Label(listen_card, text="回环设备:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=3)
+        self.cb_loopback = ttk.Combobox(listen_card, textvariable=self.var_loopback, state="readonly")
+        self.cb_loopback.grid(row=0, column=1, sticky="ew", pady=3)
+
+        ttk.Label(listen_card, text="队友语言:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Combobox(listen_card, textvariable=self.var_listen_src, values=[x[0] for x in LISTEN_LANGUAGES], state="readonly").grid(row=1, column=1, sticky="ew", pady=3)
+
+        ttk.Label(listen_card, text="字幕语言:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=3)
+        ttk.Combobox(listen_card, textvariable=self.var_listen_tgt, values=[x[0] for x in TARGET_LANGUAGES], state="readonly").grid(row=2, column=1, sticky="ew", pady=3)
+
+        ttk.Label(listen_card, text="VAD 阈值:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=3)
+        vad_row = ttk.Frame(listen_card, style="Card.TFrame")
+        vad_row.grid(row=3, column=1, sticky="ew", pady=3)
+        tk.Scale(
+            vad_row,
+            from_=0.005,
+            to=0.08,
+            resolution=0.002,
+            orient="horizontal",
+            variable=self.var_vad,
+            bg="#111827",
+            fg="#e5e7eb",
+            troughcolor="#1e293b",
+            highlightthickness=0,
+            length=150,
+            command=lambda _v: self._apply_vad_live(),
+        ).pack(side="left", fill="x", expand=True)
+        ttk.Label(vad_row, text="静音(ms):", style="Card.TLabel").pack(side="left", padx=(6, 2))
+        ttk.Spinbox(vad_row, from_=300, to=2000, increment=50, textvariable=self.var_silence_ms, width=5, command=self._apply_vad_live).pack(side="left")
+
+        ttk.Label(listen_card, text="回环电平:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=(6, 0))
+        self.pb_listen = ttk.Progressbar(listen_card, orient="horizontal", mode="determinate", maximum=100)
+        self.pb_listen.grid(row=4, column=1, sticky="ew", pady=(6, 0))
+
+        # Speak card
+        speak_card = ttk.Labelframe(grid, text="3. 回队友 (按键说中文 → 英文语音送入虚拟麦)", padding=10)
+        speak_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        speak_card.columnconfigure(1, weight=1)
+
+        ttk.Label(speak_card, text="物理麦克风:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=3)
+        self.cb_mic = ttk.Combobox(speak_card, textvariable=self.var_mic, state="readonly")
+        self.cb_mic.grid(row=0, column=1, sticky="ew", pady=3)
+
+        ttk.Label(speak_card, text="TTS 输出:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=3)
+        self.cb_output = ttk.Combobox(speak_card, textvariable=self.var_output, state="readonly")
+        self.cb_output.grid(row=1, column=1, sticky="ew", pady=3)
+
+        ttk.Label(speak_card, text="PTT 热键:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=3)
+        hk_row = ttk.Frame(speak_card, style="Card.TFrame")
+        hk_row.grid(row=2, column=1, sticky="ew", pady=3)
+        ttk.Combobox(hk_row, textvariable=self.var_ptt_key, values=PTT_KEYS, state="readonly", width=11).pack(side="left")
+        ttk.Combobox(hk_row, textvariable=self.var_ptt_mode, values=["hold", "toggle"], state="readonly", width=8).pack(side="left", padx=(6, 0))
+        ttk.Label(hk_row, text="(hold按住/toggle切换)", style="Muted.TLabel").pack(side="left", padx=(6, 0))
+
+        ttk.Label(speak_card, text="英文音色:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=3)
+        ttk.Combobox(speak_card, textvariable=self.var_voice, values=[x[0] for x in TTS_VOICES], state="readonly").grid(row=3, column=1, sticky="ew", pady=3)
+
+        ttk.Label(speak_card, text="麦电平:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=(6, 0))
+        self.pb_mic = ttk.Progressbar(speak_card, orient="horizontal", mode="determinate", maximum=100)
+        self.pb_mic.grid(row=4, column=1, sticky="ew", pady=(6, 0))
+
+        # Overlay & quick TTS test bar
+        ov_card = ttk.Labelframe(self.root, text="4. 字幕浮窗与语音测试", padding=10)
+        ov_card.pack(fill="x", **pad)
+        row_ov = ttk.Frame(ov_card, style="Card.TFrame")
+        row_ov.pack(fill="x")
+        ttk.Checkbutton(row_ov, text="显示字幕浮窗", variable=self.var_overlay_on, command=self._apply_overlay_settings).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(row_ov, text="鼠标穿透锁定", variable=self.var_overlay_lock, command=self._apply_overlay_settings).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(row_ov, text="显示原文", variable=self.var_overlay_orig, command=self._apply_overlay_settings).pack(side="left", padx=(0, 10))
+        ttk.Label(row_ov, text="字号:", style="Card.TLabel").pack(side="left")
+        ttk.Spinbox(row_ov, from_=11, to=28, textvariable=self.var_overlay_font, width=4, command=self._apply_overlay_settings).pack(side="left", padx=(4, 12))
+        ttk.Button(row_ov, text="清空字幕", command=lambda: self.overlay.clear()).pack(side="right")
+
+        row_test = ttk.Frame(ov_card, style="Card.TFrame")
+        row_test.pack(fill="x", pady=(8, 0))
+        ttk.Label(row_test, text="测试播报(中文):", style="Card.TLabel").pack(side="left", padx=(0, 6))
+        ttk.Entry(row_test, textvariable=self.var_test_text).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ttk.Button(row_test, text="翻译并播报", command=self._run_tts_test).pack(side="right")
+
+        # Conversation log
+        log_card = ttk.Labelframe(self.root, text="实时日志与对话记录", padding=8)
+        log_card.pack(fill="both", expand=True, padx=14, pady=(4, 12))
+        self.txt_log = scrolledtext.ScrolledText(
+            log_card,
+            bg="#0f172a",
+            fg="#e2e8f0",
+            insertbackground="#f8fafc",
+            font=("Consolas", 9),
+            wrap="word",
+            relief="flat",
+        )
+        self.txt_log.pack(fill="both", expand=True)
+        self.txt_log.configure(state="disabled")
+
+    def _toggle_key_visibility(self) -> None:
+        self.entry_key.configure(show="" if self.var_show_key.get() else "*")
+
+    def _refresh_devices(self) -> None:
+        self.devices = list_audio_devices()
+        lb_names = [d.name for d in self.devices.loopbacks]
+        mic_names = [d.name for d in self.devices.mics]
+        out_names = [d.name for d in self.devices.outputs]
+
+        self.cb_loopback["values"] = lb_names
+        self.cb_mic["values"] = mic_names
+        self.cb_output["values"] = out_names
+
+        if not self.var_loopback.get() or self.var_loopback.get() not in lb_names:
+            preferred = next((n for n in lb_names if "chat" in n.lower()), lb_names[0] if lb_names else "")
+            self.var_loopback.set(preferred)
+        if not self.var_mic.get() or self.var_mic.get() not in mic_names:
+            preferred = next((n for n in mic_names if "inzone" in n.lower() or "chat" in n.lower()), mic_names[0] if mic_names else "")
+            self.var_mic.set(preferred)
+        if not self.var_output.get() or self.var_output.get() not in out_names:
+            cable = next((n for n in out_names if "cable input" in n.lower()), "")
+            self.var_output.set(cable or (out_names[0] if out_names else ""))
+
+        has_cable = any("cable input" in n.lower() for n in out_names)
+        if not has_cable:
+            self._log("[提示] 未检测到 VB-CABLE (CABLE Input)。听译可直接使用；如需把英文语音送进游戏麦，请安装 VB-CABLE。")
+        self._log(f"已刷新设备：回环 {len(lb_names)} 个，麦克风 {len(mic_names)} 个，输出 {len(out_names)} 个。")
+
+    def _collect_config(self) -> AppConfig:
+        self.cfg.gcp_api_key = self.var_api_key.get().strip()
+        self.cfg.stt_model = _label_to_code(STT_MODELS, self.var_stt_model.get(), "default")
+        self.cfg.preset_name = self.var_preset.get()
+        self.cfg.listen_source_lang = _label_to_code(LISTEN_LANGUAGES, self.var_listen_src.get(), "en-US")
+        self.cfg.listen_target_lang = _label_to_code(TARGET_LANGUAGES, self.var_listen_tgt.get(), "zh-CN")
+        self.cfg.loopback_device_name = self.var_loopback.get()
+        self.cfg.vad_threshold = float(self.var_vad.get())
+        self.cfg.silence_ms = int(self.var_silence_ms.get())
+        self.cfg.mic_device_name = self.var_mic.get()
+        self.cfg.tts_output_device_name = self.var_output.get()
+        self.cfg.ptt_key = self.var_ptt_key.get()
+        self.cfg.ptt_mode = self.var_ptt_mode.get()
+        self.cfg.tts_voice_name = _label_to_code(TTS_VOICES, self.var_voice.get(), "en-US-Neural2-D")
+        self.cfg.tts_speaking_rate = float(self.var_rate.get())
+        self.cfg.overlay_enabled = bool(self.var_overlay_on.get())
+        self.cfg.overlay_click_through = bool(self.var_overlay_lock.get())
+        self.cfg.overlay_show_original = bool(self.var_overlay_orig.get())
+        self.cfg.overlay_font_size = int(self.var_overlay_font.get())
+        self.client.set_api_key(self.cfg.effective_api_key())
+        self._hotkey_watcher.update(self.cfg.ptt_key, self.cfg.ptt_mode)
+        self._apply_vad_live()
+        return self.cfg
+
+    def _save_from_ui(self) -> None:
+        cfg = self._collect_config()
+        path = save_config(cfg)
+        self._log(f"配置已保存到 {path.name}。")
+
+    def _apply_vad_live(self) -> None:
+        self._segmenter.update_params(
+            threshold=float(self.var_vad.get()),
+            silence_ms=int(self.var_silence_ms.get()),
+            min_speech_ms=self.cfg.min_speech_ms,
+            max_utterance_s=self.cfg.max_utterance_s,
+        )
+
+    def _apply_overlay_settings(self) -> None:
+        self.cfg.overlay_enabled = bool(self.var_overlay_on.get())
+        self.cfg.overlay_click_through = bool(self.var_overlay_lock.get())
+        self.cfg.overlay_show_original = bool(self.var_overlay_orig.get())
+        self.cfg.overlay_font_size = int(self.var_overlay_font.get())
+        self.overlay.configure_style(
+            opacity=self.cfg.overlay_opacity,
+            font_size=self.cfg.overlay_font_size,
+            max_lines=self.cfg.overlay_max_lines,
+            show_original=self.cfg.overlay_show_original,
+            auto_clear_s=self.cfg.overlay_auto_clear_s,
+        )
+        self.overlay.set_click_through(self.cfg.overlay_click_through)
+        self.overlay.set_visible(self.cfg.overlay_enabled)
+
+    def _on_overlay_moved(self, x: int, y: int) -> None:
+        self.cfg.overlay_x = x
+        self.cfg.overlay_y = y
+
+    def _ensure_api_key(self) -> bool:
+        self._collect_config()
+        if not self.cfg.effective_api_key():
+            messagebox.showwarning("缺少 API Key", "请先填写 Google Cloud API Key（或设置环境变量 GOOGLE_CLOUD_API_KEY）。")
+            return False
+        return True
+
+    def _toggle_listen(self) -> None:
+        if self._listening:
+            if self._listener:
+                self._listener.stop()
+                self._listener = None
+            self._listening = False
+            self.btn_listen.configure(text="▶ 启动听译 (英→中字幕)", style="Accent.TButton")
+            self._update_status_badge()
+            self._log("已停止听译。")
+            return
+
+        if not self._ensure_api_key():
+            return
+        dev = find_device_by_name(self.devices.loopbacks, self.var_loopback.get())
+        if dev is None:
+            messagebox.showerror("找不到回环设备", "请先点击“刷新音频设备”并选择一个 WASAPI 回环设备。")
+            return
+        self._segmenter.reset()
+        self._listener = LoopbackListener(
+            device=dev,
+            segmenter=self._segmenter,
+            on_utterance=self._handle_incoming_utterance,
+            on_level=lambda lvl: self._ui_queue.put(("listen_level", lvl)),
+            on_error=lambda msg: self._ui_queue.put(("log", f"[错误] {msg}")),
+        )
+        self._listener.start()
+        self._listening = True
+        self.btn_listen.configure(text="■ 停止听译", style="Danger.TButton")
+        self._update_status_badge()
+        self._log(f"开始监听：{dev.name}")
+
+    def _toggle_speak(self) -> None:
+        if self._speaking_enabled:
+            self._speaking_enabled = False
+            if self._mic_recorder.is_recording:
+                self._mic_recorder.stop()
+            self.btn_speak.configure(text="🎤 启用按键说译 (中→英语音)", style="Accent.TButton")
+            self._update_status_badge()
+            self._log("已关闭按键说译。")
+            return
+
+        if not self._ensure_api_key():
+            return
+        mic = find_device_by_name(self.devices.mics, self.var_mic.get())
+        out = find_device_by_name(self.devices.outputs, self.var_output.get())
+        if mic is None or out is None:
+            messagebox.showerror("音频设备不完整", "请选择物理麦克风和 TTS 输出设备（推荐 CABLE Input）。")
+            return
+        self._speaking_enabled = True
+        self.btn_speak.configure(text=f"■ 关闭说译 ({self.cfg.ptt_key})", style="Danger.TButton")
+        self._update_status_badge()
+        self._log(f"已启用按键说译：热键 {self.cfg.ptt_key} ({self.cfg.ptt_mode}) | 麦={mic.name} -> 输出={out.name}")
+
+    def _update_status_badge(self) -> None:
+        parts = []
+        if self._listening:
+            parts.append("听译中")
+        if self._speaking_enabled:
+            parts.append(f"PTT:{self.cfg.ptt_key}")
+        text = " | ".join(parts) if parts else "待机中"
+        color = "#4ade80" if parts else "#94a3b8"
+        self.lbl_state.configure(text=text)
+        self.overlay.set_status(f"GameLingo · {text}", color)
+
+    def _handle_incoming_utterance(self, pcm16k: bytes) -> None:
+        if self._shutting_down:
+            return
+        threading.Thread(target=self._process_incoming_worker, args=(pcm16k,), daemon=True).start()
+
+    def _process_incoming_worker(self, pcm16k: bytes) -> None:
+        try:
+            transcript = self.client.transcribe(
+                pcm16k,
+                language_code=self.cfg.listen_source_lang,
+                phrases=self.cfg.effective_phrases(),
+                model=self.cfg.stt_model,
+            )
+            if not transcript:
+                return
+            translated = self.client.translate(
+                transcript,
+                source_lang=self.cfg.listen_source_lang,
+                target_lang=self.cfg.listen_target_lang,
+            )
+            if translated:
+                self._ui_queue.put(("subtitle", ("in", transcript, translated)))
+                self._ui_queue.put(("log", f"[听] {transcript}  =>  {translated}"))
+        except GcpApiError as exc:
+            self._ui_queue.put(("log", f"[听译错误] {exc}"))
+
+    def _on_ptt_start(self) -> None:
+        if not self._speaking_enabled or self._shutting_down:
+            return
+        mic = find_device_by_name(self.devices.mics, self.cfg.mic_device_name)
+        if mic is None:
+            return
+        self._mic_recorder.start(mic)
+        self._ui_queue.put(("overlay_status", ("正在录音（松开即翻译发送）...", "#fbbf24")))
+
+    def _on_ptt_stop(self) -> None:
+        if not self._mic_recorder.is_recording:
+            return
+        pcm16k = self._mic_recorder.stop()
+        self._ui_queue.put(("refresh_status", None))
+        if len(pcm16k) < 3200:  # < 100 ms
+            return
+        threading.Thread(target=self._process_outgoing_worker, args=(pcm16k,), daemon=True).start()
+
+    def _process_outgoing_worker(self, pcm16k: bytes) -> None:
+        with self._busy_lock:
+            try:
+                src_text = self.client.transcribe(
+                    pcm16k,
+                    language_code=self.cfg.speak_source_lang,
+                    model="default",
+                )
+                if not src_text:
+                    return
+                self._speak_and_log(src_text)
+            except GcpApiError as exc:
+                self._ui_queue.put(("log", f"[说译错误] {exc}"))
+
+    def _speak_and_log(self, chinese_text: str) -> None:
+        translated = self.client.translate(
+            chinese_text,
+            source_lang=self.cfg.speak_source_lang,
+            target_lang=self.cfg.speak_target_lang,
+        )
+        if not translated:
+            return
+        self._ui_queue.put(("subtitle", ("out", chinese_text, translated)))
+        self._ui_queue.put(("log", f"[说] {chinese_text}  =>  {translated}"))
+        out = find_device_by_name(self.devices.outputs, self.cfg.tts_output_device_name)
+        if out is None:
+            self._ui_queue.put(("log", "[提示] 未找到 TTS 输出设备，仅显示文字。"))
+            return
+        pcm, sr, _ch = self.client.synthesize(
+            translated,
+            voice_name=self.cfg.tts_voice_name,
+            speaking_rate=self.cfg.tts_speaking_rate,
+        )
+        self.player.play(pcm, sr, out)
+
+    def _run_tts_test(self) -> None:
+        if not self._ensure_api_key():
+            return
+        text = self.var_test_text.get().strip()
+        if not text:
+            return
+        self._log(f"正在测试翻译并播报：{text}")
+        threading.Thread(target=self._test_tts_worker, args=(text,), daemon=True).start()
+
+    def _test_tts_worker(self, text: str) -> None:
+        try:
+            self._speak_and_log(text)
+        except GcpApiError as exc:
+            self._ui_queue.put(("log", f"[播报测试错误] {exc}"))
+
+    def _run_api_self_test(self) -> None:
+        if not self._ensure_api_key():
+            return
+        self._log("正在测试 Google Cloud 三件套 (Translate / TTS / STT)...")
+        threading.Thread(target=self._api_self_test_worker, daemon=True).start()
+
+    def _api_self_test_worker(self) -> None:
+        res = self.client.self_test()
+        self._ui_queue.put(("log", f"  Translation: {'✓' if res.translate_ok else '✗'} {res.translate_detail}"))
+        self._ui_queue.put(("log", f"  Text-to-Speech: {'✓' if res.tts_ok else '✗'} {res.tts_detail}"))
+        self._ui_queue.put(("log", f"  Speech-to-Text: {'✓' if res.stt_ok else '✗'} {res.stt_detail}"))
+        if res.all_ok:
+            self._ui_queue.put(("log", "[成功] Google Cloud 三件套全部连通！"))
+
+    def _log(self, msg: str) -> None:
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        self.txt_log.configure(state="normal")
+        self.txt_log.insert("end", f"[{ts}] {msg}\n")
+        self.txt_log.see("end")
+        self.txt_log.configure(state="disabled")
+
+    def _poll_ui_queue(self) -> None:
+        if self._shutting_down:
+            return
+        try:
+            while True:
+                kind, payload = self._ui_queue.get_nowait()
+                if kind == "log":
+                    self._log(str(payload))
+                elif kind == "subtitle":
+                    direction, orig, trans = payload  # type: ignore[misc]
+                    self.overlay.push_entry(direction, orig, trans)
+                elif kind == "listen_level":
+                    val = min(100, int(float(payload) * 1400))  # type: ignore[arg-type]
+                    self.pb_listen["value"] = val
+                elif kind == "mic_level":
+                    val = min(100, int(float(payload) * 1400))  # type: ignore[arg-type]
+                    self.pb_mic["value"] = val
+                elif kind == "overlay_status":
+                    text, color = payload  # type: ignore[misc]
+                    self.overlay.set_status(text, color)
+                elif kind == "refresh_status":
+                    self._update_status_badge()
+        except queue.Empty:
+            pass
+        self.root.after(40, self._poll_ui_queue)
+
+    def _on_close(self) -> None:
+        self._shutting_down = True
+        save_config(self._collect_config())
+        self._hotkey_watcher.stop()
+        if self._listener:
+            self._listener.stop()
+        if self._mic_recorder.is_recording:
+            self._mic_recorder.stop()
+        self.client.close()
+        self.overlay.destroy()
+        self.root.destroy()
+
+    def run(self) -> None:
+        self.root.mainloop()
+
+
+def launch() -> None:
+    app = GameLingoApp()
+    app.run()

@@ -1,0 +1,28 @@
+# Local credentials & user config (NEVER commit secrets)
+config.local.json
+.env
+.env.*
+*service-account*.json
+*credentials*.json
+passwd/
+
+# Python virtual env, caches, and bytecode
+.venv/
+.pip-cache/
+.tmp/
+.pyinstaller-cache/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Build artifacts
+build/
+dist/
+*.spec
+*.egg-info/
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
