@@ -2,6 +2,16 @@
 
 所有日期均按 **Asia/Tokyo (UTC+9 / JST)** 记录。
 
+## [0.8.0] - 2026-12-27
+
+### Added
+- **双路本地 AI 人声过滤（Silero VAD ONNX · 听译与回队友双通道独立运行）**：
+  - 新增 `gamelingo/vad.py` 并内置官方 MIT 协议 `silero_vad.onnx`（2.10 MB），基于 `onnxruntime` CPU 单线程推理（单帧 < 1 ms、低 CPU 占用，无需 PyTorch）。
+  - **听队友（游戏回环）** 与 **回队友（真实麦克风）** 各自持有独立 RNN 状态，实时拦截枪声、爆炸、脚步声、机械键盘敲击与风扇底噪，仅在确认真实人声后才推流给 Gemini Live，同时节省输入 Token 额度并防止激烈交火拖慢队友报点。
+  - 引入滞回释放阈值（句中保持为起音阈值的 `0.72×`）与 `300 ms` 预缓冲，确保过滤环境音的同时不吞首音节、不断轻辅音。
+  - 界面卡片 1 新增 **AI 人声过滤 (Silero · 抗枪声/脚步/键盘)** 一键开关；开启时左右两侧滑块自动切换为 **人声概率阈值（0.20~0.85，默认 0.50）**，蓝色实时条直接显示 AI 人声概率（0~100%），取消勾选时可随时切回传统音量阈值模式。
+  - 更新 `requirements.txt`、`scripts/build_exe.ps1` 与 `.github/workflows/build-windows.yml` 自动打包 `onnxruntime` 与 `gamelingo/assets/silero_vad.onnx`。
+
 ## [0.7.0] - 2026-12-27
 
 ### Fixed

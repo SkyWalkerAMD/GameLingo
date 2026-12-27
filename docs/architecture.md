@@ -1,13 +1,13 @@
-# GameLingo 架构说明（v0.7.0）
+# GameLingo 架构说明（v0.8.0）
 
-GameLingo 是面向 Windows 的全游戏通用实时双向语音同传桌面工具。`v0.7.0` 采用 **Gemini Live API（`v1beta BidiGenerateContent` 双向持久 WebSocket 长连接）** 与进程级序列化 `_PortAudioManager` 音频引擎，默认模型为 **`gemini-live-1`**（支持全球 70+ 语言全自动检测，可选切换 `gemini-4-live-translate`）。
+GameLingo 是面向 Windows 的全游戏通用实时双向语音同传桌面工具。`v0.8.0` 采用 **Gemini Live API（`v1beta BidiGenerateContent` 双向持久 WebSocket 长连接）** + **双路本地 Silero VAD ONNX 神经网络人声过滤** + 进程级序列化 `_PortAudioManager` 音频引擎，默认模型为 **`gemini-live-1`**（支持全球 70+ 语言全自动检测，可选切换 `gemini-4-live-translate`）。
 
 ## 整体数据流
 
 ```text
 [听队友 / 70+ 语种 → 中文语音 + 中文字幕（一键切换）]
   游戏/耳机回环通道 (如 INZONE H9 II - Game [Loopback])
-        │  WASAPI Loopback + StreamingVadSegmenter (250 ms 预缓冲 + 抗单帧杂音)
+        │  WASAPI Loopback (非阻塞轮询) + Silero VAD ONNX (抗枪声/爆炸/脚步) + 300 ms 预缓冲
         │  (若与播报设备同端点，自动经 EchoGate 屏蔽回放窗口)
         ▼
   16 kHz Mono PCM16 实时分片流
@@ -20,7 +20,7 @@ GameLingo 是面向 Windows 的全游戏通用实时双向语音同传桌面工�
 [回队友 / 切换·长按·自由麦 → 目标语言语音送入虚拟线]
   真实麦克风 (如 耳机式麦克风 INZONE H9 II - Chat)
         │  全局热键 (12 ms GetAsyncKeyState: T / Y / MOUSE4 / MOUSE5, toggle / hold / open_mic)
-        │  StreamingMicListener (Toggle/OpenMic) 或 LivePttMicStreamer (Hold 直连长连接)
+        │  StreamingMicListener + 独立 Silero VAD ONNX (抗键盘/鼠标/风扇声) 或 LivePttMicStreamer (Hold)
         ▼
   16 kHz Mono PCM16 ──► 持久 WebSocket Gemini Live (AUDIO 输出, 默认 Fola)
         ▼

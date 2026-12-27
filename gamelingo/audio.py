@@ -380,16 +380,19 @@ class VadSegmenter:
 
 
 class StreamingVadSegmenter:
-    """Low-latency streaming VAD emitting live PCM chunks as speech happens."""
+    """Low-latency streaming VAD supporting both Silero neural speech detection and RMS gating."""
 
     def __init__(
         self,
         threshold: float = 0.015,
         frame_ms: int = 50,
-        pre_roll_ms: int = 250,
+        pre_roll_ms: int = 300,
         silence_ms: int = 600,
         min_onset_frames: int = 2,
         max_utterance_s: float = 8.0,
+        neural_detector=None,
+        use_neural_vad: bool = False,
+        speech_prob_threshold: float = 0.50,
     ) -> None:
         self.threshold = float(threshold)
         self.frame_ms = max(10, int(frame_ms))
@@ -397,26 +400,65 @@ class StreamingVadSegmenter:
         self.silence_frames = max(1, silence_ms // self.frame_ms)
         self.min_onset_frames = max(1, int(min_onset_frames))
         self.max_frames = max(self.min_onset_frames + 2, int(max_utterance_s * 1000 / self.frame_ms))
+        self._neural_detector = neural_detector
+        self.use_neural_vad = bool(use_neural_vad and neural_detector is not None)
+        self.speech_prob_threshold = max(0.10, min(0.95, float(speech_prob_threshold)))
 
         self._pre_roll: collections.deque[bytes] = collections.deque(maxlen=self.pre_roll_frames)
         self._pending: list[bytes] = []
         self._streaming = False
         self._silent_count = 0
         self._sent_frames = 0
+        self._zero_silence_frames = 0
+        self._meter_level = 0.0
+
+    @property
+    def neural_active(self) -> bool:
+        return bool(self.use_neural_vad and self._neural_detector is not None)
+
+    @property
+    def meter_level(self) -> float:
+        """Latest normalized meter value in [0.0, 1.0] (speech probability in neural mode, else RMS)."""
+        return self._meter_level
 
     def update_params(
         self,
         threshold: float,
         silence_ms: int,
         max_utterance_s: float = 8.0,
+        *,
+        use_neural_vad: bool | None = None,
+        speech_prob_threshold: float | None = None,
     ) -> None:
         self.threshold = float(threshold)
         self.silence_frames = max(1, silence_ms // self.frame_ms)
         self.max_frames = max(self.min_onset_frames + 2, int(max_utterance_s * 1000 / self.frame_ms))
+        if use_neural_vad is not None:
+            self.use_neural_vad = bool(use_neural_vad and self._neural_detector is not None)
+        if speech_prob_threshold is not None:
+            self.speech_prob_threshold = max(0.10, min(0.95, float(speech_prob_threshold)))
 
     def feed(self, pcm16_16k_frame: bytes) -> list[tuple[str, bytes]]:
         rms = pcm16_rms(pcm16_16k_frame)
-        is_voiced = rms >= self.threshold
+        if self.neural_active and self._neural_detector is not None:
+            if rms < 0.0015:
+                prob = 0.0
+                self._zero_silence_frames += 1
+                if not self._streaming and self._zero_silence_frames == 12:
+                    self._neural_detector.reset()
+            else:
+                self._zero_silence_frames = 0
+                prob = float(self._neural_detector.speech_probability(pcm16_16k_frame))
+            self._meter_level = max(0.0, min(1.0, prob))
+            if self._streaming:
+                # Slightly lower release threshold prevents clipping soft consonants mid-sentence
+                is_voiced = (prob >= self.speech_prob_threshold * 0.72) and (rms >= 0.003)
+            else:
+                is_voiced = (prob >= self.speech_prob_threshold) and (rms >= 0.005)
+        else:
+            self._meter_level = min(1.0, rms * 14.0)
+            is_voiced = rms >= self.threshold
+
         events: list[tuple[str, bytes]] = []
 
         if not self._streaming:
@@ -463,6 +505,10 @@ class StreamingVadSegmenter:
         self._streaming = False
         self._silent_count = 0
         self._sent_frames = 0
+        self._zero_silence_frames = 0
+        self._meter_level = 0.0
+        if self._neural_detector is not None:
+            self._neural_detector.reset()
 
 
 class StreamingLoopbackListener:
@@ -526,8 +572,9 @@ class StreamingLoopbackListener:
                 self._on_level(0.0)
                 return
             was_blocked = False
-            self._on_level(pcm16_rms(frame_16k))
-            for kind, data in self._segmenter.feed(frame_16k):
+            events = self._segmenter.feed(frame_16k)
+            self._on_level(self._segmenter.meter_level)
+            for kind, data in events:
                 if kind == "chunk":
                     self._on_chunk(data)
                 elif kind == "end":
@@ -684,8 +731,9 @@ class StreamingMicListener:
                 was_blocked = False
 
                 pcm16k = downmix_and_resample_pcm16(raw, src_rate, src_ch, 16000)
-                self._on_level(pcm16_rms(pcm16k))
-                for kind, data in self._segmenter.feed(pcm16k):
+                events = self._segmenter.feed(pcm16k)
+                self._on_level(self._segmenter.meter_level)
+                for kind, data in events:
                     if kind == "chunk":
                         self._on_chunk(data)
                     elif kind == "end":
@@ -778,7 +826,7 @@ class LivePttMicStreamer:
             while not self._stop_event.is_set() and (time.monotonic() - start_t) < 15.0:
                 raw = stream.read(chunk_frames, exception_on_overflow=False)
                 pcm16k = downmix_and_resample_pcm16(raw, src_rate, src_ch, 16000)
-                self._on_level(pcm16_rms(pcm16k))
+                self._on_level(min(1.0, pcm16_rms(pcm16k) * 14.0))
                 if not pcm16k:
                     continue
                 if not streaming_started:
@@ -852,7 +900,7 @@ class LoopbackListener:
             while not self._stop_event.is_set():
                 raw = stream.read(chunk_frames, exception_on_overflow=False)
                 pcm16k = downmix_and_resample_pcm16(raw, src_rate, src_ch, 16000)
-                self._on_level(pcm16_rms(pcm16k))
+                self._on_level(min(1.0, pcm16_rms(pcm16k) * 14.0))
                 utterance = self._segmenter.feed(pcm16k)
                 if utterance:
                     self._on_utterance(utterance)
@@ -935,7 +983,7 @@ class MicPttRecorder:
             while not self._stop_event.is_set() and (time.monotonic() - start_t) < 15.0:
                 raw = stream.read(chunk_frames, exception_on_overflow=False)
                 pcm16k = downmix_and_resample_pcm16(raw, src_rate, src_ch, 16000)
-                self._on_level(pcm16_rms(pcm16k))
+                self._on_level(min(1.0, pcm16_rms(pcm16k) * 14.0))
                 self._frames.append(pcm16k)
         except Exception as exc:
             self._on_error(f"麦克风录音失败：{exc}")

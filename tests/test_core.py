@@ -56,6 +56,11 @@ from gamelingo.gemini_live_client import (
     parse_server_content,
 )
 from gamelingo.hotkey import format_vk_name, resolve_vk_code
+from gamelingo.vad import (
+    SileroVadDetector,
+    is_neural_vad_available,
+    resolve_silero_model_path,
+)
 
 
 def _make_sine_pcm16(freq: float, duration_s: float, rate: int = 16000, amp: float = 0.25) -> bytes:
@@ -556,6 +561,120 @@ class TestHotkey(unittest.TestCase):
         self.assertEqual(format_vk_name(0x05), "MOUSE4")
         self.assertEqual(format_vk_name(0x06), "MOUSE5")
         self.assertEqual(format_vk_name(0xA4), "VK_0xA4")
+
+
+class TestSileroNeuralVad(unittest.TestCase):
+    def _make_gunshot_burst(self, duration_s: float = 0.6, rate: int = 16000) -> bytes:
+        rng = np.random.default_rng(42)
+        n = int(rate * duration_s)
+        sig = np.zeros(n, dtype=np.float32)
+        for onset_s in (0.05, 0.22, 0.40):
+            idx = int(onset_s * rate)
+            length = min(int(0.08 * rate), n - idx)
+            env = np.exp(-np.linspace(0.0, 9.0, length, dtype=np.float32))
+            sig[idx : idx + length] += rng.normal(0.0, 0.65, length).astype(np.float32) * env
+        return (np.clip(sig, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+
+    def _make_footsteps(self, duration_s: float = 0.8, rate: int = 16000) -> bytes:
+        n = int(rate * duration_s)
+        t = np.arange(n, dtype=np.float32) / rate
+        sig = np.zeros(n, dtype=np.float32)
+        for onset_s in (0.08, 0.35, 0.62):
+            idx = int(onset_s * rate)
+            length = min(int(0.09 * rate), n - idx)
+            lt = t[:length]
+            env = np.exp(-lt * 45.0)
+            sig[idx : idx + length] += (np.sin(2 * np.pi * 85.0 * lt) * 0.55) * env
+        return (np.clip(sig, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+
+    def _make_keyboard_clicks(self, duration_s: float = 0.6, rate: int = 16000) -> bytes:
+        rng = np.random.default_rng(7)
+        n = int(rate * duration_s)
+        sig = np.zeros(n, dtype=np.float32)
+        for onset_s in (0.04, 0.14, 0.25, 0.36, 0.48):
+            idx = int(onset_s * rate)
+            length = min(int(0.008 * rate), n - idx)
+            env = np.exp(-np.linspace(0.0, 10.0, length, dtype=np.float32))
+            sig[idx : idx + length] += rng.normal(0.0, 0.45, length).astype(np.float32) * env
+        return (np.clip(sig, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+
+    def test_neural_segmenter_hysteresis_with_mock_detector(self) -> None:
+        probs = iter([0.05, 0.60, 0.72, 0.38, 0.10, 0.10, 0.10])
+
+        class FakeDetector:
+            def __init__(self) -> None:
+                self.resets = 0
+
+            def speech_probability(self, _pcm: bytes) -> float:
+                return next(probs, 0.0)
+
+            def reset(self) -> None:
+                self.resets += 1
+
+        det = FakeDetector()
+        seg = StreamingVadSegmenter(
+            frame_ms=50,
+            pre_roll_ms=100,
+            silence_ms=150,
+            min_onset_frames=2,
+            neural_detector=det,
+            use_neural_vad=True,
+            speech_prob_threshold=0.50,
+        )
+        loud = _make_sine_pcm16(300.0, 0.05, rate=16000, amp=0.25)
+
+        self.assertTrue(seg.neural_active)
+        self.assertEqual(seg.feed(loud), [])  # 0.05 -> noise rejected despite high RMS
+        self.assertEqual(seg.feed(loud), [])  # 0.60 -> onset 1/2
+        ev = seg.feed(loud)                   # 0.72 -> onset 2/2 -> burst
+        self.assertEqual([k for k, _ in ev], ["chunk"])
+        # 0.38 >= 0.50 * 0.72 (0.36) -> kept alive mid-sentence by hysteresis
+        ev_mid = seg.feed(loud)
+        self.assertEqual([k for k, _ in ev_mid], ["chunk"])
+        self.assertEqual([k for k, _ in seg.feed(loud)], ["chunk"])
+        self.assertEqual([k for k, _ in seg.feed(loud)], ["chunk"])
+        self.assertEqual([k for k, _ in seg.feed(loud)], ["chunk", "end"])
+        seg.reset()
+        self.assertGreaterEqual(det.resets, 1)
+
+    @unittest.skipUnless(is_neural_vad_available(), "onnxruntime or silero_vad.onnx not installed")
+    def test_silero_onnx_rejects_gunshots_footsteps_and_keyboard_clicks(self) -> None:
+        self.assertIsNotNone(resolve_silero_model_path())
+        det_a = SileroVadDetector()
+        det_b = SileroVadDetector()
+
+        for label, pcm in [
+            ("silence", bytes(1600 * 10)),
+            ("gunshots", self._make_gunshot_burst()),
+            ("footsteps", self._make_footsteps()),
+            ("keyboard", self._make_keyboard_clicks()),
+        ]:
+            det_a.reset()
+            seg = StreamingVadSegmenter(
+                frame_ms=50,
+                pre_roll_ms=300,
+                silence_ms=400,
+                min_onset_frames=2,
+                neural_detector=det_a,
+                use_neural_vad=True,
+                speech_prob_threshold=0.48,
+            )
+            triggered = False
+            max_p = 0.0
+            for i in range(0, len(pcm), 1600):
+                chunk = pcm[i : i + 1600]
+                if len(chunk) < 1600:
+                    continue
+                evs = seg.feed(chunk)
+                max_p = max(max_p, seg.meter_level)
+                if evs:
+                    triggered = True
+            self.assertFalse(triggered, f"{label} unexpectedly triggered neural VAD (max_p={max_p:.3f})")
+
+        # Ensure second independent detector works cleanly without state clash
+        p_sil = det_b.speech_probability(bytes(1600))
+        self.assertGreaterEqual(p_sil, 0.0)
+        self.assertLessEqual(p_sil, 0.25)
 
 
 if __name__ == "__main__":

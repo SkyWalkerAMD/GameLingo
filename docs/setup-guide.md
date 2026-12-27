@@ -1,4 +1,4 @@
-# 部署与使用指南（v0.7.0）
+# 部署与使用指南（v0.8.0）
 
 ## 1. Gemini API Key 准备
 
@@ -35,8 +35,8 @@ Set-Location 'F:\Gemini\Antigravity Projects\GameLingo'
 
 ## 4. 首次启动与一键开玩
 
-1. 打开 `GameLingo-v0.7.0.exe`（或运行 `scripts\run.ps1`；如在反作弊/管理员权限游戏内全局热键不响应，右键以管理员身份运行）。
-2. 填入允许调用 `Gemini API` 的 **Gemini Key**，点击 **保存配置** → **一键测试 Gemini Live**（确认双 `✓`）。
+1. 打开 `GameLingo-v0.8.0.exe`（或运行 `scripts\run.ps1`；如在反作弊/管理员权限游戏内全局热键不响应，右键以管理员身份运行）。
+2. 填入允许调用 `Gemini API` 的 **Gemini Key**，默认已勾选 **AI 人声过滤 (Silero · 抗枪声/脚步/键盘)**，点击 **保存配置** → **一键测试 Gemini Live**（确认双 `✓`）。
 3. 在 **2. 听队友** 确认：
    - **回环设备**：游戏声音所在通道（如 `扬声器 (INZONE H9 II - Game) [Loopback]`）
    - **输出中文**：`简体中文 (zh-CN)` 或 `繁體中文 (zh-TW)`

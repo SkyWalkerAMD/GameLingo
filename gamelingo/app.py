@@ -1,4 +1,4 @@
-"""Main dark desktop control panel GUI for GameLingo (v0.7.0: Toggle/Hold/OpenMic + thread-safe PortAudio)."""
+"""Main dark desktop control panel GUI for GameLingo (v0.8.0: Dual Silero AI VAD + Toggle/Hold/OpenMic)."""
 
 from __future__ import annotations
 
@@ -43,6 +43,7 @@ from .gcp_client import GcpApiError
 from .gemini_live_client import GeminiLiveClient, PersistentLiveSession
 from .hotkey import GlobalHotkeyWatcher, capture_next_pressed_key, is_running_as_admin
 from .overlay import SubtitleOverlay
+from .vad import try_create_silero_detector
 
 GEMINI_MODELS: list[tuple[str, str]] = [
     ("Gemini Live 1 (gemini-live-1 · 默认)", "gemini-live-1"),
@@ -189,15 +190,28 @@ class GameLingoApp:
         self._detecting_key = False
         self._shutting_down = False
 
+        self._listen_vad_detector = try_create_silero_detector()
+        self._mic_vad_detector = try_create_silero_detector()
+        self._neural_vad_ready = (
+            self._listen_vad_detector is not None and self._mic_vad_detector is not None
+        )
+        neural_on = bool(self.cfg.neural_vad_enabled and self._neural_vad_ready)
+
         self._listen_segmenter = StreamingVadSegmenter(
             threshold=self.cfg.vad_threshold,
             silence_ms=self.cfg.silence_ms,
             max_utterance_s=self.cfg.max_utterance_s,
+            neural_detector=self._listen_vad_detector,
+            use_neural_vad=neural_on,
+            speech_prob_threshold=self.cfg.listen_speech_prob,
         )
         self._mic_segmenter = StreamingVadSegmenter(
             threshold=self.cfg.mic_vad_threshold,
             silence_ms=self.cfg.mic_silence_ms,
             max_utterance_s=self.cfg.max_utterance_s,
+            neural_detector=self._mic_vad_detector,
+            use_neural_vad=neural_on,
+            speech_prob_threshold=self.cfg.mic_speech_prob,
         )
         self._ptt_streamer = LivePttMicStreamer(
             on_chunk=self._on_ptt_pcm_chunk,
@@ -241,9 +255,15 @@ class GameLingoApp:
         self._refresh_devices(force_reinit=False)
         self._apply_listen_audio_output()
         self._apply_speak_controls_live(restart_if_active=False)
+        self._sync_vad_scales()
         self._hotkey_watcher.start()
         self._poll_ui_queue()
-        self._log("就绪：v0.7.0 已修复 PortAudio 多线程断言崩溃，新增按键切换/长按开关（候选 T / Y / MOUSE4 / MOUSE5）。")
+        if self._neural_vad_ready and self.var_neural_vad.get():
+            self._log("就绪：v0.8.0 已启用双路 AI 人声过滤（Silero VAD ONNX），自动屏蔽枪声、爆炸、脚步与机械键盘声。")
+        elif self._neural_vad_ready:
+            self._log("就绪：v0.8.0 当前处于音量阈值模式（可随时勾选顶部「AI 人声过滤」抗枪声/脚步/键盘）。")
+        else:
+            self._log("就绪：v0.8.0 未加载 ONNX 人声模型，已自动回退至音量阈值模式。")
         if not is_running_as_admin():
             self._log("提示：如在反作弊/管理员权限游戏内全局热键不响应，右键以管理员身份运行 GameLingo 即可。")
 
@@ -310,6 +330,8 @@ class GameLingoApp:
         self.var_listen_speak = tk.BooleanVar(value=self.cfg.listen_speak_enabled)
         self.var_listen_out = tk.StringVar(value=self.cfg.listen_output_device_name)
         self.var_listen_vol = tk.DoubleVar(value=self.cfg.listen_volume)
+        self.var_neural_vad = tk.BooleanVar(value=bool(self.cfg.neural_vad_enabled and self._neural_vad_ready))
+        self.var_listen_prob = tk.DoubleVar(value=self.cfg.listen_speech_prob)
         self.var_vad = tk.DoubleVar(value=self.cfg.vad_threshold)
         self.var_silence_ms = tk.IntVar(value=self.cfg.silence_ms)
 
@@ -320,6 +342,7 @@ class GameLingoApp:
         init_key = self.cfg.ptt_key if self.cfg.ptt_key in PTT_KEYS else "T"
         self.var_ptt_key = tk.StringVar(value=init_key)
         self.var_hotkey_beep = tk.BooleanVar(value=self.cfg.hotkey_beep)
+        self.var_mic_prob = tk.DoubleVar(value=self.cfg.mic_speech_prob)
         self.var_mic_vad = tk.DoubleVar(value=self.cfg.mic_vad_threshold)
         self.var_duck_mic = tk.BooleanVar(value=self.cfg.speak_duck_during_listen)
         self.var_speak_tgt = tk.StringVar(value=_code_to_label(TARGET_LANGUAGES, self.cfg.speak_target_lang))
@@ -341,7 +364,7 @@ class GameLingoApp:
         ttk.Label(header, text=f"{__app_name__} v{__version__}", style="Title.TLabel").pack(side="left")
         ttk.Label(
             header,
-            text="  双向持久长连接 · 切换/长按/自由麦 · 耳机中文播报 + 70+ 语言自动检测",
+            text="  双路 Silero AI 人声过滤 · 切换/长按/自由麦 · 耳机中文播报 + 70+ 语言",
             style="Sub.TLabel",
         ).pack(side="left", pady=(4, 0))
         self.btn_refresh = ttk.Button(
@@ -383,7 +406,15 @@ class GameLingoApp:
             state="readonly",
             width=46,
         ).grid(row=1, column=1, sticky="w", pady=(5, 0))
-        ttk.Label(api_card, text="预设：通用 (Generic)", style="Auto.TLabel").grid(row=1, column=2, columnspan=2, sticky="e", pady=(5, 0))
+        self.chk_neural_vad = ttk.Checkbutton(
+            api_card,
+            text="AI 人声过滤 (Silero · 抗枪声/脚步/键盘)",
+            variable=self.var_neural_vad,
+            command=self._on_neural_vad_toggled,
+        )
+        self.chk_neural_vad.grid(row=1, column=2, columnspan=2, sticky="e", pady=(5, 0))
+        if not self._neural_vad_ready:
+            self.chk_neural_vad.configure(state="disabled")
 
         # Audio grid: Listen (left) + Speak (right)
         grid = ttk.Frame(self.root)
@@ -443,23 +474,25 @@ class GameLingoApp:
         ttk.Label(vol_row, text="静音(ms):", style="Card.TLabel").pack(side="left", padx=(6, 2))
         ttk.Spinbox(vol_row, from_=250, to=2000, increment=50, textvariable=self.var_silence_ms, width=5, command=self._apply_vad_live).pack(side="left")
 
-        ttk.Label(listen_card, text="VAD 阈值:", style="Card.TLabel").grid(row=5, column=0, sticky="w", pady=2)
+        self.lbl_listen_vad = ttk.Label(listen_card, text="人声概率:", style="Card.TLabel")
+        self.lbl_listen_vad.grid(row=5, column=0, sticky="w", pady=2)
         vad_row = ttk.Frame(listen_card, style="Card.TFrame")
         vad_row.grid(row=5, column=1, sticky="ew", pady=2)
-        tk.Scale(
+        self.scale_listen_vad = tk.Scale(
             vad_row,
-            from_=0.005,
-            to=0.08,
-            resolution=0.002,
+            from_=0.20,
+            to=0.85,
+            resolution=0.02,
             orient="horizontal",
-            variable=self.var_vad,
+            variable=self.var_listen_prob,
             bg="#111827",
             fg="#e5e7eb",
             troughcolor="#1e293b",
             highlightthickness=0,
             length=140,
             command=lambda _v: self._apply_vad_live(),
-        ).pack(side="left", fill="x", expand=True)
+        )
+        self.scale_listen_vad.pack(side="left", fill="x", expand=True)
         self.pb_listen = ttk.Progressbar(vad_row, orient="horizontal", mode="determinate", maximum=100, length=100)
         self.pb_listen.pack(side="right", padx=(8, 0))
 
@@ -527,23 +560,25 @@ class GameLingoApp:
             command=lambda: self._apply_speak_controls_live(restart_if_active=False),
         ).pack(side="right", padx=(4, 0))
 
-        ttk.Label(speak_card, text="麦 VAD:", style="Card.TLabel").grid(row=5, column=0, sticky="w", pady=2)
+        self.lbl_mic_vad = ttk.Label(speak_card, text="麦人声率:", style="Card.TLabel")
+        self.lbl_mic_vad.grid(row=5, column=0, sticky="w", pady=2)
         mvad_row = ttk.Frame(speak_card, style="Card.TFrame")
         mvad_row.grid(row=5, column=1, sticky="ew", pady=2)
-        tk.Scale(
+        self.scale_mic_vad = tk.Scale(
             mvad_row,
-            from_=0.005,
-            to=0.08,
-            resolution=0.002,
+            from_=0.20,
+            to=0.85,
+            resolution=0.02,
             orient="horizontal",
-            variable=self.var_mic_vad,
+            variable=self.var_mic_prob,
             bg="#111827",
             fg="#e5e7eb",
             troughcolor="#1e293b",
             highlightthickness=0,
             length=140,
             command=lambda _v: self._apply_vad_live(),
-        ).pack(side="left", fill="x", expand=True)
+        )
+        self.scale_mic_vad.pack(side="left", fill="x", expand=True)
         self.pb_mic = ttk.Progressbar(mvad_row, orient="horizontal", mode="determinate", maximum=100, length=100)
         self.pb_mic.pack(side="right", padx=(8, 0))
 
@@ -701,6 +736,8 @@ class GameLingoApp:
         if self.var_listen_out.get().strip():
             self.cfg.listen_output_device_name = self.var_listen_out.get()
         self.cfg.listen_volume = float(self.var_listen_vol.get())
+        self.cfg.neural_vad_enabled = bool(self.var_neural_vad.get())
+        self.cfg.listen_speech_prob = float(self.var_listen_prob.get())
         self.cfg.vad_threshold = float(self.var_vad.get())
         self.cfg.silence_ms = int(self.var_silence_ms.get())
         if self.var_mic.get().strip():
@@ -711,6 +748,7 @@ class GameLingoApp:
         self.cfg.hotkey_scope = _label_to_code(HOTKEY_SCOPES, self.var_hotkey_scope.get(), "speak_only")
         self.cfg.ptt_key = self.var_ptt_key.get().strip() or "T"
         self.cfg.hotkey_beep = bool(self.var_hotkey_beep.get())
+        self.cfg.mic_speech_prob = float(self.var_mic_prob.get())
         self.cfg.mic_vad_threshold = float(self.var_mic_vad.get())
         self.cfg.mic_silence_ms = int(self.var_silence_ms.get())
         self.cfg.speak_duck_during_listen = bool(self.var_duck_mic.get())
@@ -732,16 +770,52 @@ class GameLingoApp:
         path = save_config(cfg)
         self._log(f"配置已保存到 {path.name}。")
 
+    def _sync_vad_scales(self) -> None:
+        neural_on = bool(self.var_neural_vad.get() and self._neural_vad_ready)
+        if neural_on:
+            self.lbl_listen_vad.configure(text="人声概率:")
+            self.scale_listen_vad.configure(
+                from_=0.20, to=0.85, resolution=0.02, variable=self.var_listen_prob
+            )
+            self.lbl_mic_vad.configure(text="麦人声率:")
+            self.scale_mic_vad.configure(
+                from_=0.20, to=0.85, resolution=0.02, variable=self.var_mic_prob
+            )
+        else:
+            self.lbl_listen_vad.configure(text="音量阈值:")
+            self.scale_listen_vad.configure(
+                from_=0.005, to=0.08, resolution=0.002, variable=self.var_vad
+            )
+            self.lbl_mic_vad.configure(text="麦音量:")
+            self.scale_mic_vad.configure(
+                from_=0.005, to=0.08, resolution=0.002, variable=self.var_mic_vad
+            )
+        self._apply_vad_live()
+
+    def _on_neural_vad_toggled(self) -> None:
+        self._sync_vad_scales()
+        neural_on = bool(self.var_neural_vad.get() and self._neural_vad_ready)
+        self._log(
+            "[人声过滤] 已开启双路 Silero AI 人声检测（实时条显示人声概率 0~100%，自动滤除枪声/脚步/键盘）。"
+            if neural_on
+            else "[人声过滤] 已切换为传统音量阈值模式（RMS）。"
+        )
+
     def _apply_vad_live(self) -> None:
+        neural_on = bool(self.var_neural_vad.get() and self._neural_vad_ready)
         self._listen_segmenter.update_params(
             threshold=float(self.var_vad.get()),
             silence_ms=int(self.var_silence_ms.get()),
             max_utterance_s=self.cfg.max_utterance_s,
+            use_neural_vad=neural_on,
+            speech_prob_threshold=float(self.var_listen_prob.get()),
         )
         self._mic_segmenter.update_params(
             threshold=float(self.var_mic_vad.get()),
             silence_ms=int(self.var_silence_ms.get()),
             max_utterance_s=self.cfg.max_utterance_s,
+            use_neural_vad=neural_on,
+            speech_prob_threshold=float(self.var_mic_prob.get()),
         )
 
     def _apply_overlay_settings(self) -> None:
@@ -1180,10 +1254,10 @@ class GameLingoApp:
                         lang_tag = ""
                     self.overlay.push_entry(direction, orig, trans, lang_tag)
                 elif kind == "listen_level":
-                    val = min(100, int(float(payload) * 1400))  # type: ignore[arg-type]
+                    val = min(100, int(float(payload) * 100))  # type: ignore[arg-type]
                     self.pb_listen["value"] = val
                 elif kind == "mic_level":
-                    val = min(100, int(float(payload) * 1400))  # type: ignore[arg-type]
+                    val = min(100, int(float(payload) * 100))  # type: ignore[arg-type]
                     self.pb_mic["value"] = val
                 elif kind == "hotkey_activate":
                     self._handle_hotkey_activate()

@@ -25,6 +25,8 @@ $env:PYINSTALLER_CONFIG_DIR = $CacheDir
 $env:TEMP = $TmpDir
 $env:TMP = $TmpDir
 
+$AssetsData = (Join-Path $Root 'gamelingo\assets') + ';gamelingo/assets'
+
 $ArgsList = @(
     '-m', 'PyInstaller',
     '--noconfirm',
@@ -36,6 +38,8 @@ $ArgsList = @(
     '--specpath', $WorkDir,
     '--collect-all', 'pyaudiowpatch',
     '--collect-all', 'websockets',
+    '--collect-binaries', 'onnxruntime',
+    '--add-data', $AssetsData,
     (Join-Path $Root 'main.py')
 )
 
@@ -52,6 +56,8 @@ if ($OneFile) {
         '--specpath', $WorkDir,
         '--collect-all', 'pyaudiowpatch',
         '--collect-all', 'websockets',
+        '--collect-binaries', 'onnxruntime',
+        '--add-data', $AssetsData,
         (Join-Path $Root 'main.py')
     )
 }

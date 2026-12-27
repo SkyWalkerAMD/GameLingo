@@ -4,7 +4,7 @@
 
 ## 功能特点
 
-- **持久 WebSocket 长连接 · 全球 70+ 语言全自动检测**：通过 Windows WASAPI 回环抓取任意耳机/游戏通道音频，流式 VAD 边说边发，**默认同时支持“耳机中文语音播报 + 透明置顶中文字幕浮窗”**，两者均可随时一键开关并实时调节播报音量；自动识别双通道耳机（如 Game + Chat）物理防回声，同设备时自动启用 `EchoGate` 防自反馈门控。
+- **持久 WebSocket 长连接 + 双路 Silero AI 人声过滤**：通过 Windows WASAPI 回环抓取任意耳机/游戏通道音频，内置 **Silero VAD ONNX**（`onnxruntime` CPU，听队友与回队友双路独立实例），在本地自动滤除枪声、爆炸、脚步与机械键盘声后再推流给 Gemini Live（省额度、不堵交火报点队列）；**默认同时支持“耳机中文语音播报 + 透明置顶中文字幕浮窗”**，双通道耳机物理防回声，同设备时自动启用 `EchoGate`。
 - **一键总开关 + 切换/长按/自由麦控制**：顶部 **▶ 一键开启游戏同传** 同时启动听译与说译；回队友支持 **按键切换开关 (Toggle)**、**按键长按开关 (Hold)** 与 **自由麦常开 (Open Mic)** 三种模式，热键候选为 **`T`、`Y`、`MOUSE4`、`MOUSE5`**，可选控制「仅回队友语音」或「全部语音」，支持开关短提示音，24 kHz 译文语音直连持久 WebSocket 流式输出到 **VB-CABLE**。
 - **极简界面、开箱即用**：移除冗余语种、STT 模型与多游戏预设下拉框，统一内置通用游戏术语；修复深色高对比度 dropdown 显示。
 - **安全凭据管理**：Gemini API Key 仅保存在本地 `config.local.json`（已加入 `.gitignore`），通过 `x-goog-api-key` WebSocket 请求头发送（绝不出现在 URL 中），错误日志自动脱敏。
@@ -41,4 +41,4 @@
 ## 注意事项
 
 - 切勿将 `config.local.json`、`.env` 或任何 API Key 提交到公开仓库。
-- `gamelingo/gcp_client.py` 仍保留在仓库中以便历史参考/扩展，当前 GUI（`v0.7.0`）已精简为纯 Gemini Live 双向持久长连接模式（默认 `gemini-live-1`）。
+- `gamelingo/gcp_client.py` 仍保留在仓库中以便历史参考/扩展，当前 GUI（`v0.8.0`）已精简为纯 Gemini Live 双向持久长连接 + 双路 Silero AI 人声过滤模式（默认 `gemini-live-1`）。

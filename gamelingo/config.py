@@ -157,6 +157,8 @@ class AppConfig:
     listen_speak_enabled: bool = True
     listen_output_device_name: str = ""
     listen_volume: float = 0.90
+    neural_vad_enabled: bool = True
+    listen_speech_prob: float = 0.50
     vad_threshold: float = 0.015
     silence_ms: int = 600
     max_utterance_s: float = 8.0
@@ -171,6 +173,7 @@ class AppConfig:
     ptt_mode: str = "toggle"  # "toggle", "hold", or "open_mic"
     hotkey_scope: str = "speak_only"  # "speak_only" or "all_voice"
     hotkey_beep: bool = True
+    mic_speech_prob: float = 0.50
     mic_vad_threshold: float = 0.022
     mic_silence_ms: int = 600
     speak_duck_during_listen: bool = True
