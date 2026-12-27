@@ -88,6 +88,12 @@ TTS_VOICES: list[tuple[str, str]] = [
     ("ja-JP-Neural2-B (日语女声)", "ja-JP-Neural2-B"),
 ]
 
+SPEAK_MODES: list[tuple[str, str]] = [
+    ("自由麦 (说话自动发)", "open_mic"),
+    ("按住说话 (PTT)", "hold"),
+    ("按键开关 (PTT)", "toggle"),
+]
+
 PTT_KEYS: list[str] = [
     "V",
     "B",
@@ -168,13 +174,16 @@ class AppConfig:
     max_utterance_s: float = 8.0
     min_speech_ms: int = 250
 
-    # Outgoing: user mic (PTT) -> translated speech -> virtual mic
+    # Outgoing: user mic (Open Mic or PTT) -> translated speech -> virtual mic
     speak_source_lang: str = "cmn-Hans-CN"
     speak_target_lang: str = "en"
     mic_device_name: str = ""
     tts_output_device_name: str = ""
-    ptt_key: str = "V"
-    ptt_mode: str = "hold"  # "hold" or "toggle"
+    ptt_key: str = "MOUSE5"
+    ptt_mode: str = "open_mic"  # "open_mic", "hold", or "toggle"
+    mic_vad_threshold: float = 0.022
+    mic_silence_ms: int = 600
+    speak_duck_during_listen: bool = True
     tts_voice_name: str = "en-US-Neural2-D"
     tts_speaking_rate: float = 1.08
 

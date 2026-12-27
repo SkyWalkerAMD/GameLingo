@@ -1,4 +1,4 @@
-"""Main dark desktop control panel GUI for GameLingo (v0.5.0: persistent WS + Chinese voice & subtitles)."""
+"""Main dark desktop control panel GUI for GameLingo (v0.6.0: Open Mic + PTT + persistent WS)."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from .audio import (
     MicPttRecorder,
     StreamingAudioPlayer,
     StreamingLoopbackListener,
+    StreamingMicListener,
     StreamingVadSegmenter,
     devices_share_endpoint,
     find_device_by_name,
@@ -25,14 +26,15 @@ from .config import (
     GEMINI_LIVE_VOICES,
     LANG_SHORT_LABELS,
     PTT_KEYS,
+    SPEAK_MODES,
     TARGET_LANGUAGES,
     AppConfig,
     load_config,
     save_config,
 )
 from .gcp_client import GcpApiError
-from .gemini_live_client import GeminiLiveClient, PersistentLiveListenSession
-from .hotkey import GlobalHotkeyWatcher
+from .gemini_live_client import GeminiLiveClient, PersistentLiveSession
+from .hotkey import GlobalHotkeyWatcher, capture_next_pressed_key
 from .overlay import SubtitleOverlay
 
 GEMINI_MODELS: list[tuple[str, str]] = [
@@ -62,7 +64,6 @@ def choose_default_listen_output(loopback_name: str, output_names: list[str]) ->
     non_cable = [n for n in output_names if "cable" not in n.lower()]
     candidates = non_cable or output_names
 
-    # Prefer physically separate Chat channel when loopback is Game (e.g. INZONE H9 II)
     separate = [n for n in candidates if not devices_share_endpoint(loopback_name, n)]
     for n in separate:
         if "chat" in n.lower() or "headset" in n.lower() or "头戴" in n:
@@ -73,7 +74,7 @@ def choose_default_listen_output(loopback_name: str, output_names: list[str]) ->
 
 
 class GameLingoApp:
-    """Coordinates persistent Gemini Live WS, streaming Chinese voice + subtitles, and PTT."""
+    """Coordinates bidirectional persistent Gemini Live WS, Open Mic VAD, PTT, and overlay."""
 
     def __init__(self) -> None:
         self.cfg: AppConfig = load_config()
@@ -83,25 +84,45 @@ class GameLingoApp:
             model=model_id,
         )
         self.outgoing_player = AudioPlayer()
-        self.echo_gate = EchoGate(tail_s=0.28)
+        # Shared playing gate: always tracks when Chinese headset voice is playing.
+        # Loopback only consults it when loopback & playback share one endpoint;
+        # Open Mic consults it when "播报时暂避自由麦" is checked to prevent boom-mic bleed.
+        self.listen_play_gate = EchoGate(tail_s=0.28)
         self.listen_player = StreamingAudioPlayer(
             src_rate=24000,
-            echo_gate=None,
+            echo_gate=self.listen_play_gate,
             on_error=lambda msg: self._ui_queue.put(("log", f"[播报错误] {msg}")),
         )
         self.listen_player.start()
+
+        self.speak_player = StreamingAudioPlayer(
+            src_rate=24000,
+            echo_gate=None,
+            on_error=lambda msg: self._ui_queue.put(("log", f"[虚拟麦播报错误] {msg}")),
+        )
+        self.speak_player.start()
         self.devices: AudioDeviceList = AudioDeviceList([], [], [])
 
         self._ui_queue: queue.Queue[tuple[str, object]] = queue.Queue()
         self._listener: StreamingLoopbackListener | None = None
-        self._live_session: PersistentLiveListenSession | None = None
+        self._live_listen_session: PersistentLiveSession | None = None
+        self._mic_listener: StreamingMicListener | None = None
+        self._live_speak_session: PersistentLiveSession | None = None
+
         self._listening = False
         self._speaking_enabled = False
+        self._detecting_key = False
         self._shutting_down = False
         self._busy_lock = threading.Lock()
-        self._segmenter = StreamingVadSegmenter(
+
+        self._listen_segmenter = StreamingVadSegmenter(
             threshold=self.cfg.vad_threshold,
             silence_ms=self.cfg.silence_ms,
+            max_utterance_s=self.cfg.max_utterance_s,
+        )
+        self._mic_segmenter = StreamingVadSegmenter(
+            threshold=self.cfg.mic_vad_threshold,
+            silence_ms=self.cfg.mic_silence_ms,
             max_utterance_s=self.cfg.max_utterance_s,
         )
         self._mic_recorder = MicPttRecorder(
@@ -117,8 +138,8 @@ class GameLingoApp:
 
         self.root = tk.Tk()
         self.root.title(f"{__app_name__} v{__version__} - Gemini Live 全球 70+ 语言实时双向同传")
-        self.root.geometry("960x760")
-        self.root.minsize(860, 680)
+        self.root.geometry("980x780")
+        self.root.minsize(880, 700)
         self.root.configure(bg="#0b1120")
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -143,10 +164,11 @@ class GameLingoApp:
 
         self._refresh_devices()
         self._apply_listen_audio_output()
+        self._apply_speak_controls_live(restart_if_active=False)
         self._hotkey_watcher.start()
         self._poll_ui_queue()
-        self._log("就绪：v0.5.0 已启用持久 WebSocket 长连接，支持耳机中文语音播报 + 中文字幕浮窗一键切换。")
-        self._log("提示：点击顶部「▶ 一键开启游戏同传」即可同时启动听译与按键说译。")
+        self._log("就绪：v0.6.0 已新增「自由麦 (说话自动发)」持久长连接模式，并修复热键即时生效与按键检测。")
+        self._log("提示：点击顶部「▶ 一键开启游戏同传」即可同时开启听译与自由麦/热键说译。")
 
     def _resolve_model_from_cfg(self) -> str:
         if self.cfg.backend == "gemini_live_translate":
@@ -212,17 +234,21 @@ class GameLingoApp:
         self.var_listen_vol = tk.DoubleVar(value=self.cfg.listen_volume)
         self.var_vad = tk.DoubleVar(value=self.cfg.vad_threshold)
         self.var_silence_ms = tk.IntVar(value=self.cfg.silence_ms)
+
         self.var_mic = tk.StringVar(value=self.cfg.mic_device_name)
         self.var_output = tk.StringVar(value=self.cfg.tts_output_device_name)
+        self.var_speak_mode = tk.StringVar(value=_code_to_label(SPEAK_MODES, self.cfg.ptt_mode))
         self.var_ptt_key = tk.StringVar(value=self.cfg.ptt_key)
-        self.var_ptt_mode = tk.StringVar(value=self.cfg.ptt_mode)
+        self.var_mic_vad = tk.DoubleVar(value=self.cfg.mic_vad_threshold)
+        self.var_duck_mic = tk.BooleanVar(value=self.cfg.speak_duck_during_listen)
         self.var_speak_tgt = tk.StringVar(value=_code_to_label(TARGET_LANGUAGES, self.cfg.speak_target_lang))
         self.var_voice = tk.StringVar(value=_code_to_label(GEMINI_LIVE_VOICES, self.cfg.gemini_voice_name))
+
         self.var_overlay_on = tk.BooleanVar(value=self.cfg.overlay_enabled)
         self.var_overlay_lock = tk.BooleanVar(value=self.cfg.overlay_click_through)
         self.var_overlay_orig = tk.BooleanVar(value=self.cfg.overlay_show_original)
         self.var_overlay_font = tk.IntVar(value=self.cfg.overlay_font_size)
-        self.var_test_text = tk.StringVar(value="我看到两个人正在房区里，小心左边。")
+        self.var_test_text = tk.StringVar(value="有一队敌人来了。")
         self.var_show_key = tk.BooleanVar(value=False)
 
     def _build_ui(self) -> None:
@@ -234,7 +260,7 @@ class GameLingoApp:
         ttk.Label(header, text=f"{__app_name__} v{__version__}", style="Title.TLabel").pack(side="left")
         ttk.Label(
             header,
-            text="  持久长连接 · 70+ 语言全自动检测 · 耳机中文播报 + 字幕双模式",
+            text="  双向持久长连接 · 自由麦 + 耳机中文播报 + 70+ 语言全自动检测",
             style="Sub.TLabel",
         ).pack(side="left", pady=(4, 0))
         self.btn_refresh = ttk.Button(header, text="刷新音频设备", command=self._refresh_devices)
@@ -328,7 +354,7 @@ class GameLingoApp:
             fg="#e5e7eb",
             troughcolor="#1e293b",
             highlightthickness=0,
-            length=150,
+            length=140,
             command=lambda _v: self._apply_listen_audio_output(),
         ).pack(side="left", fill="x", expand=True)
         ttk.Label(vol_row, text="静音(ms):", style="Card.TLabel").pack(side="left", padx=(6, 2))
@@ -348,47 +374,80 @@ class GameLingoApp:
             fg="#e5e7eb",
             troughcolor="#1e293b",
             highlightthickness=0,
-            length=150,
+            length=140,
             command=lambda _v: self._apply_vad_live(),
         ).pack(side="left", fill="x", expand=True)
-        self.pb_listen = ttk.Progressbar(vad_row, orient="horizontal", mode="determinate", maximum=100, length=110)
+        self.pb_listen = ttk.Progressbar(vad_row, orient="horizontal", mode="determinate", maximum=100, length=100)
         self.pb_listen.pack(side="right", padx=(8, 0))
 
         # Speak card
-        speak_card = ttk.Labelframe(grid, text="3. 回队友 (按键说话 → 译文语音送入虚拟麦)", padding=10)
+        speak_card = ttk.Labelframe(grid, text="3. 回队友 (自由麦 / 按键说话 → 译文语音送虚拟麦)", padding=10)
         speak_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         speak_card.columnconfigure(1, weight=1)
 
-        ttk.Label(speak_card, text="物理麦克风:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=3)
+        ttk.Label(speak_card, text="物理麦克风:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=2)
         self.cb_mic = ttk.Combobox(speak_card, textvariable=self.var_mic, state="readonly")
-        self.cb_mic.grid(row=0, column=1, sticky="ew", pady=3)
+        self.cb_mic.grid(row=0, column=1, sticky="ew", pady=2)
 
-        ttk.Label(speak_card, text="虚拟麦输出:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Label(speak_card, text="虚拟麦输出:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=2)
         self.cb_output = ttk.Combobox(speak_card, textvariable=self.var_output, state="readonly")
-        self.cb_output.grid(row=1, column=1, sticky="ew", pady=3)
+        self.cb_output.grid(row=1, column=1, sticky="ew", pady=2)
+        self.cb_output.bind("<<ComboboxSelected>>", lambda _e: self._apply_speak_controls_live(restart_if_active=False))
 
-        ttk.Label(speak_card, text="PTT 热键:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=3)
+        ttk.Label(speak_card, text="说话模式:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=2)
+        mode_row = ttk.Frame(speak_card, style="Card.TFrame")
+        mode_row.grid(row=2, column=1, sticky="ew", pady=2)
+        self.cb_speak_mode = ttk.Combobox(
+            mode_row,
+            textvariable=self.var_speak_mode,
+            values=[x[0] for x in SPEAK_MODES],
+            state="readonly",
+            width=18,
+        )
+        self.cb_speak_mode.pack(side="left")
+        self.cb_speak_mode.bind("<<ComboboxSelected>>", lambda _e: self._apply_speak_controls_live(restart_if_active=True))
+        ttk.Checkbutton(
+            mode_row,
+            text="播报时暂避麦",
+            variable=self.var_duck_mic,
+            command=lambda: self._apply_speak_controls_live(restart_if_active=False),
+        ).pack(side="right")
+
+        ttk.Label(speak_card, text="PTT 热键:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=2)
         hk_row = ttk.Frame(speak_card, style="Card.TFrame")
-        hk_row.grid(row=2, column=1, sticky="ew", pady=3)
-        ttk.Combobox(hk_row, textvariable=self.var_ptt_key, values=PTT_KEYS, state="readonly", width=11).pack(side="left")
-        ttk.Combobox(hk_row, textvariable=self.var_ptt_mode, values=["hold", "toggle"], state="readonly", width=8).pack(side="left", padx=(6, 0))
-        ttk.Label(hk_row, text="(hold按住/toggle切换)", style="Muted.TLabel").pack(side="left", padx=(6, 0))
+        hk_row.grid(row=3, column=1, sticky="ew", pady=2)
+        self.cb_ptt_key = ttk.Combobox(hk_row, textvariable=self.var_ptt_key, values=PTT_KEYS, state="readonly", width=13)
+        self.cb_ptt_key.pack(side="left")
+        self.cb_ptt_key.bind("<<ComboboxSelected>>", lambda _e: self._apply_speak_controls_live(restart_if_active=False))
+        self.btn_detect_key = ttk.Button(hk_row, text="检测按键", command=self._start_key_detect)
+        self.btn_detect_key.pack(side="left", padx=(6, 0))
+        ttk.Label(hk_row, text="(自由麦模式无需热键)", style="Muted.TLabel").pack(side="right")
 
-        ttk.Label(speak_card, text="目标/音色:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=3)
+        ttk.Label(speak_card, text="目标/音色:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=2)
         out_row = ttk.Frame(speak_card, style="Card.TFrame")
-        out_row.grid(row=3, column=1, sticky="ew", pady=3)
+        out_row.grid(row=4, column=1, sticky="ew", pady=2)
         ttk.Combobox(out_row, textvariable=self.var_speak_tgt, values=[x[0] for x in TARGET_LANGUAGES], state="readonly", width=14).pack(side="left")
         ttk.Combobox(out_row, textvariable=self.var_voice, values=[x[0] for x in GEMINI_LIVE_VOICES], state="readonly", width=16).pack(side="left", padx=(6, 0), fill="x", expand=True)
 
-        ttk.Label(speak_card, text="麦电平:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=(8, 0))
-        self.pb_mic = ttk.Progressbar(speak_card, orient="horizontal", mode="determinate", maximum=100)
-        self.pb_mic.grid(row=4, column=1, sticky="ew", pady=(8, 0))
-
-        ttk.Label(
-            speak_card,
-            text="推荐：回环选 Game、中文播报选 Chat，同一副耳机双通道物理零回声。",
-            style="Muted.TLabel",
-        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        ttk.Label(speak_card, text="自由麦阈值:", style="Card.TLabel").grid(row=5, column=0, sticky="w", pady=2)
+        mvad_row = ttk.Frame(speak_card, style="Card.TFrame")
+        mvad_row.grid(row=5, column=1, sticky="ew", pady=2)
+        tk.Scale(
+            mvad_row,
+            from_=0.005,
+            to=0.08,
+            resolution=0.002,
+            orient="horizontal",
+            variable=self.var_mic_vad,
+            bg="#111827",
+            fg="#e5e7eb",
+            troughcolor="#1e293b",
+            highlightthickness=0,
+            length=140,
+            command=lambda _v: self._apply_vad_live(),
+        ).pack(side="left", fill="x", expand=True)
+        self.pb_mic = ttk.Progressbar(mvad_row, orient="horizontal", mode="determinate", maximum=100, length=100)
+        self.pb_mic.pack(side="right", padx=(8, 0))
 
         # Card 4: Overlay & quick test bar
         ov_card = ttk.Labelframe(self.root, text="4. 字幕浮窗与语音测试", padding=9)
@@ -427,6 +486,19 @@ class GameLingoApp:
     def _toggle_key_visibility(self) -> None:
         self.entry_key.configure(show="" if self.var_show_key.get() else "*")
 
+    def _start_key_detect(self) -> None:
+        if self._detecting_key:
+            return
+        self._detecting_key = True
+        self.btn_detect_key.configure(text="请按目标键(4s)...")
+        self._log("[按键检测] 请在 4 秒内按下你想绑定的鼠标侧键或键盘按键...")
+
+        def _worker() -> None:
+            detected = capture_next_pressed_key(timeout_s=4.0)
+            self._ui_queue.put(("key_detected", detected))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _refresh_devices(self) -> None:
         self.devices = list_audio_devices()
         lb_names = [d.name for d in self.devices.loopbacks]
@@ -451,6 +523,7 @@ class GameLingoApp:
             self.var_output.set(cable or (out_names[0] if out_names else ""))
 
         self._apply_listen_audio_output()
+        self._apply_speak_controls_live(restart_if_active=False)
         has_cable = any("cable input" in n.lower() for n in out_names)
         if not has_cable:
             self._log("[提示] 未检测到 VB-CABLE (CABLE Input)。听译可直接用；回队友语音需安装 VB-CABLE。")
@@ -464,16 +537,14 @@ class GameLingoApp:
         dev = find_device_by_name(self.devices.outputs, out_name)
 
         same_endpoint = devices_share_endpoint(lb_name, out_name)
-        gate_for_use = self.echo_gate if (speak_on and same_endpoint) else None
-
         self.listen_player.configure(
             device=dev,
             gain=vol,
             enabled=speak_on,
-            echo_gate=gate_for_use,
+            echo_gate=self.listen_play_gate,
         )
         if self._listener is not None:
-            self._listener.set_echo_gate(gate_for_use)
+            self._listener.set_echo_gate(self.listen_play_gate if (speak_on and same_endpoint) else None)
 
         if not speak_on:
             self.lbl_isolation.configure(text="仅显示字幕", style="Muted.TLabel")
@@ -481,6 +552,30 @@ class GameLingoApp:
             self.lbl_isolation.configure(text="同设备 · 防回声门控已启用", style="Warn.TLabel")
         else:
             self.lbl_isolation.configure(text="双通道物理隔离 ✓", style="Good.TLabel")
+        if hasattr(self, "overlay"):
+            self._update_status_badge()
+
+    def _apply_speak_controls_live(self, *, restart_if_active: bool) -> None:
+        mode = _label_to_code(SPEAK_MODES, self.var_speak_mode.get(), "open_mic")
+        key = self.var_ptt_key.get().strip() or "MOUSE5"
+        self.cfg.ptt_mode = mode
+        self.cfg.ptt_key = key
+        self.cfg.mic_device_name = self.var_mic.get()
+        self.cfg.tts_output_device_name = self.var_output.get()
+        self.cfg.speak_duck_during_listen = bool(self.var_duck_mic.get())
+
+        out_dev = find_device_by_name(self.devices.outputs, self.cfg.tts_output_device_name)
+        self.speak_player.configure(device=out_dev, gain=1.0, enabled=True, echo_gate=None)
+        self._hotkey_watcher.update(key, mode)
+
+        if self._mic_listener is not None:
+            self._mic_listener.set_echo_gate(
+                self.listen_play_gate if self.cfg.speak_duck_during_listen else None
+            )
+
+        if restart_if_active and self._speaking_enabled:
+            self._stop_speak()
+            self._start_speak()
         if hasattr(self, "overlay"):
             self._update_status_badge()
 
@@ -499,8 +594,11 @@ class GameLingoApp:
         self.cfg.silence_ms = int(self.var_silence_ms.get())
         self.cfg.mic_device_name = self.var_mic.get()
         self.cfg.tts_output_device_name = self.var_output.get()
-        self.cfg.ptt_key = self.var_ptt_key.get()
-        self.cfg.ptt_mode = self.var_ptt_mode.get()
+        self.cfg.ptt_mode = _label_to_code(SPEAK_MODES, self.var_speak_mode.get(), "open_mic")
+        self.cfg.ptt_key = self.var_ptt_key.get().strip() or "MOUSE5"
+        self.cfg.mic_vad_threshold = float(self.var_mic_vad.get())
+        self.cfg.mic_silence_ms = int(self.var_silence_ms.get())
+        self.cfg.speak_duck_during_listen = bool(self.var_duck_mic.get())
         self.cfg.speak_target_lang = _label_to_code(TARGET_LANGUAGES, self.var_speak_tgt.get(), "en")
         self.cfg.overlay_enabled = bool(self.var_overlay_on.get())
         self.cfg.overlay_click_through = bool(self.var_overlay_lock.get())
@@ -520,8 +618,13 @@ class GameLingoApp:
         self._log(f"配置已保存到 {path.name}。")
 
     def _apply_vad_live(self) -> None:
-        self._segmenter.update_params(
+        self._listen_segmenter.update_params(
             threshold=float(self.var_vad.get()),
+            silence_ms=int(self.var_silence_ms.get()),
+            max_utterance_s=self.cfg.max_utterance_s,
+        )
+        self._mic_segmenter.update_params(
+            threshold=float(self.var_mic_vad.get()),
             silence_ms=int(self.var_silence_ms.get()),
             max_utterance_s=self.cfg.max_utterance_s,
         )
@@ -564,7 +667,6 @@ class GameLingoApp:
         if not self._ensure_api_key():
             return
         self._start_listen()
-        # Start outgoing PTT too if mic & output are present
         mic = find_device_by_name(self.devices.mics, self.var_mic.get())
         out = find_device_by_name(self.devices.outputs, self.var_output.get())
         if mic is not None and out is not None:
@@ -588,31 +690,32 @@ class GameLingoApp:
             messagebox.showerror("找不到回环设备", "请先点击“刷新音频设备”并选择一个 WASAPI 回环设备。")
             return
         self._collect_config()
-        self.echo_gate.reset()
-        self._segmenter.reset()
+        self.listen_play_gate.reset()
+        self._listen_segmenter.reset()
 
         model_id = self._resolve_model_from_cfg()
-        self._live_session = PersistentLiveListenSession(
+        self._live_listen_session = PersistentLiveSession(
             api_key=self.cfg.effective_gemini_api_key(),
             model=model_id,
             target_lang=self.cfg.listen_target_lang,
             voice_name=self.cfg.gemini_voice_name,
             phrases=self.cfg.effective_phrases(),
+            direction="incoming",
             on_audio_chunk=self.listen_player.enqueue_chunk,
             on_audio_turn_end=self.listen_player.end_turn,
-            on_turn_complete=self._on_live_turn_complete,
-            on_status=lambda s: self._ui_queue.put(("log", f"[长连接] {s}")),
+            on_turn_complete=self._on_live_listen_turn_complete,
+            on_status=lambda s: self._ui_queue.put(("log", f"[听译长连接] {s}")),
             on_error=lambda e: self._ui_queue.put(("log", f"[听译错误] {e}")),
         )
-        self._live_session.start()
+        self._live_listen_session.start()
 
         same_ep = devices_share_endpoint(self.var_loopback.get(), self.var_listen_out.get())
-        gate_for_use = self.echo_gate if (self.var_listen_speak.get() and same_ep) else None
+        gate_for_use = self.listen_play_gate if (self.var_listen_speak.get() and same_ep) else None
         self._listener = StreamingLoopbackListener(
             device=dev,
-            segmenter=self._segmenter,
-            on_chunk=lambda pcm: self._live_session.feed_audio(pcm) if self._live_session else None,
-            on_end=lambda: self._live_session.end_utterance() if self._live_session else None,
+            segmenter=self._listen_segmenter,
+            on_chunk=lambda pcm: self._live_listen_session.feed_audio(pcm) if self._live_listen_session else None,
+            on_end=lambda: self._live_listen_session.end_utterance() if self._live_listen_session else None,
             on_level=lambda lvl: self._ui_queue.put(("listen_level", lvl)),
             on_error=lambda msg: self._ui_queue.put(("log", f"[错误] {msg}")),
             echo_gate=gate_for_use,
@@ -626,11 +729,11 @@ class GameLingoApp:
         if self._listener:
             self._listener.stop()
             self._listener = None
-        if self._live_session:
-            self._live_session.stop()
-            self._live_session = None
+        if self._live_listen_session:
+            self._live_listen_session.stop()
+            self._live_listen_session = None
         self.listen_player.end_turn()
-        self.echo_gate.reset()
+        self.listen_play_gate.reset()
         self._listening = False
         self._log("已停止听译长连接。")
 
@@ -644,19 +747,63 @@ class GameLingoApp:
         self._update_status_badge()
 
     def _start_speak(self) -> None:
+        self._collect_config()
         mic = find_device_by_name(self.devices.mics, self.var_mic.get())
         out = find_device_by_name(self.devices.outputs, self.var_output.get())
         if mic is None or out is None:
             messagebox.showerror("音频设备不完整", "请选择物理麦克风和虚拟麦输出设备（推荐 CABLE Input）。")
             return
+
+        self.speak_player.configure(device=out, gain=1.0, enabled=True, echo_gate=None)
+        self._hotkey_watcher.update(self.cfg.ptt_key, self.cfg.ptt_mode)
         self._speaking_enabled = True
-        self._log(f"已启用按键说译：热键 {self.cfg.ptt_key} ({self.cfg.ptt_mode}) | 麦={mic.name} -> 输出={out.name}")
+
+        if self.cfg.ptt_mode == "open_mic":
+            self._mic_segmenter.reset()
+            model_id = self._resolve_model_from_cfg()
+            self._live_speak_session = PersistentLiveSession(
+                api_key=self.cfg.effective_gemini_api_key(),
+                model=model_id,
+                target_lang=self.cfg.speak_target_lang,
+                voice_name=self.cfg.gemini_voice_name,
+                phrases=self.cfg.effective_phrases(),
+                direction="outgoing",
+                on_audio_chunk=self.speak_player.enqueue_chunk,
+                on_audio_turn_end=self.speak_player.end_turn,
+                on_turn_complete=self._on_live_speak_turn_complete,
+                on_status=lambda s: self._ui_queue.put(("log", f"[自由麦长连接] {s}")),
+                on_error=lambda e: self._ui_queue.put(("log", f"[说译错误] {e}")),
+            )
+            self._live_speak_session.start()
+            self._mic_listener = StreamingMicListener(
+                device=mic,
+                segmenter=self._mic_segmenter,
+                on_chunk=lambda pcm: self._live_speak_session.feed_audio(pcm) if self._live_speak_session else None,
+                on_end=lambda: self._live_speak_session.end_utterance() if self._live_speak_session else None,
+                on_level=lambda lvl: self._ui_queue.put(("mic_level", lvl)),
+                on_error=lambda msg: self._ui_queue.put(("log", f"[自由麦错误] {msg}")),
+                echo_gate=self.listen_play_gate if self.cfg.speak_duck_during_listen else None,
+            )
+            self._mic_listener.start()
+            self._log(f"已启动自由麦长连接：{mic.name} -> {out.name}（直接开口说话即自动翻译送出）")
+        else:
+            self._log(
+                f"已启用按键说译：热键 {self.cfg.ptt_key} ({self.cfg.ptt_mode}) | 麦={mic.name} -> 输出={out.name}"
+            )
+            self._log("[提示] 若在以管理员身份运行的游戏里热键无响应，请右键以管理员身份启动 GameLingo 或改用自由麦模式。")
 
     def _stop_speak(self) -> None:
         self._speaking_enabled = False
+        if self._mic_listener:
+            self._mic_listener.stop()
+            self._mic_listener = None
+        if self._live_speak_session:
+            self._live_speak_session.stop()
+            self._live_speak_session = None
         if self._mic_recorder.is_recording:
             self._mic_recorder.stop()
-        self._log("已关闭按键说译。")
+        self.speak_player.end_turn()
+        self._log("已关闭回队友说译。")
 
     def _update_status_badge(self) -> None:
         any_on = self._listening or self._speaking_enabled
@@ -669,8 +816,9 @@ class GameLingoApp:
             text="■ 停听译" if self._listening else "仅听译",
             style="Danger.TButton" if self._listening else "Accent.TButton",
         )
+        speak_tag = "自由麦" if self.cfg.ptt_mode == "open_mic" else f"PTT:{self.cfg.ptt_key}"
         self.btn_speak.configure(
-            text=f"■ 停说译({self.cfg.ptt_key})" if self._speaking_enabled else "仅说译",
+            text=f"■ 停说译({speak_tag})" if self._speaking_enabled else "仅说译",
             style="Danger.TButton" if self._speaking_enabled else "Accent.TButton",
         )
 
@@ -678,13 +826,13 @@ class GameLingoApp:
         if self._listening:
             parts.append("听译(语音+字幕)" if self.var_listen_speak.get() else "听译(字幕)")
         if self._speaking_enabled:
-            parts.append(f"PTT:{self.cfg.ptt_key}")
+            parts.append(speak_tag)
         text = " | ".join(parts) if parts else "待机中"
         color = "#4ade80" if parts else "#94a3b8"
         self.lbl_state.configure(text=text)
         self.overlay.set_status(f"GameLingo · {text}", color)
 
-    def _on_live_turn_complete(self, orig: str, trans: str, detected_lang: str) -> None:
+    def _on_live_listen_turn_complete(self, orig: str, trans: str, detected_lang: str) -> None:
         if self._shutting_down or not trans:
             return
         code = (detected_lang or "").split("-", 1)[0].lower()
@@ -696,13 +844,20 @@ class GameLingoApp:
         else:
             self._ui_queue.put(("log", f"[听·{log_lang}] {trans}"))
 
+    def _on_live_speak_turn_complete(self, orig: str, trans: str, _detected_lang: str) -> None:
+        if self._shutting_down or (not trans and not orig):
+            return
+        self._ui_queue.put(("subtitle", ("out", orig, trans or "(语音已发送)", "")))
+        self._ui_queue.put(("log", f"[说·自由麦] {orig or '(语音)'}  =>  {trans or '(语音已输出)'}"))
+
     def _on_ptt_start(self) -> None:
-        if not self._speaking_enabled or self._shutting_down:
+        if not self._speaking_enabled or self._shutting_down or self.cfg.ptt_mode == "open_mic":
             return
         mic = find_device_by_name(self.devices.mics, self.cfg.mic_device_name)
         if mic is None:
             return
         self._mic_recorder.start(mic)
+        self._ui_queue.put(("log", f"[PTT] 热键 {self.cfg.ptt_key} 已触发，开始录音..."))
         self._ui_queue.put(("overlay_status", ("正在录音（松开即翻译发送）...", "#fbbf24")))
 
     def _on_ptt_stop(self) -> None:
@@ -711,7 +866,9 @@ class GameLingoApp:
         pcm16k = self._mic_recorder.stop()
         self._ui_queue.put(("refresh_status", None))
         if len(pcm16k) < 3200:
+            self._ui_queue.put(("log", "[PTT] 录音时间过短，已忽略。"))
             return
+        self._ui_queue.put(("log", f"[PTT] 录音结束 ({len(pcm16k) // 32} ms)，正在翻译发送..."))
         threading.Thread(target=self._process_outgoing_worker, args=(pcm16k,), daemon=True).start()
 
     def _process_outgoing_worker(self, pcm16k: bytes) -> None:
@@ -758,14 +915,11 @@ class GameLingoApp:
             if res.audio_pcm24k:
                 dev = find_device_by_name(self.devices.outputs, self.cfg.listen_output_device_name)
                 if dev is not None:
-                    same_ep = devices_share_endpoint(self.cfg.loopback_device_name, dev.name)
-                    if same_ep:
-                        self.echo_gate.set_playing(True)
+                    self.listen_play_gate.set_playing(True)
                     try:
                         self.outgoing_player.play(res.audio_pcm24k, 24000, dev, gain=self.cfg.listen_volume)
                     finally:
-                        if same_ep:
-                            self.echo_gate.set_playing(False)
+                        self.listen_play_gate.set_playing(False)
         except GcpApiError as exc:
             self._ui_queue.put(("log", f"[耳机播报测试错误] {exc}"))
 
@@ -838,6 +992,19 @@ class GameLingoApp:
                     self.overlay.set_status(text, color)
                 elif kind == "refresh_status":
                     self._update_status_badge()
+                elif kind == "key_detected":
+                    self._detecting_key = False
+                    self.btn_detect_key.configure(text="检测按键")
+                    if payload:
+                        key_name = str(payload)
+                        existing = list(self.cb_ptt_key["values"])
+                        if key_name not in existing:
+                            self.cb_ptt_key["values"] = existing + [key_name]
+                        self.var_ptt_key.set(key_name)
+                        self._apply_speak_controls_live(restart_if_active=False)
+                        self._log(f"[按键检测] 已识别并绑定热键：{key_name}")
+                    else:
+                        self._log("[按键检测] 4 秒内未收到按键信号（若鼠标侧键在驱动里映射为宏或被管理员窗口拦截，请直接选自由麦模式）。")
         except queue.Empty:
             pass
         self.root.after(40, self._poll_ui_queue)
@@ -847,9 +1014,9 @@ class GameLingoApp:
         save_config(self._collect_config())
         self._hotkey_watcher.stop()
         self._stop_listen()
-        if self._mic_recorder.is_recording:
-            self._mic_recorder.stop()
+        self._stop_speak()
         self.listen_player.stop()
+        self.speak_player.stop()
         self.overlay.destroy()
         self.root.destroy()
 

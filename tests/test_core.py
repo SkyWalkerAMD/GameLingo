@@ -38,7 +38,7 @@ from gamelingo.gemini_live_client import (
     build_outgoing_setup,
     parse_server_content,
 )
-from gamelingo.hotkey import resolve_vk_code
+from gamelingo.hotkey import format_vk_name, resolve_vk_code
 
 
 def _make_sine_pcm16(freq: float, duration_s: float, rate: int = 16000, amp: float = 0.25) -> bytes:
@@ -413,8 +413,13 @@ class TestHotkey(unittest.TestCase):
     def test_resolve_vk_code(self) -> None:
         self.assertEqual(resolve_vk_code("v"), 0x56)
         self.assertEqual(resolve_vk_code("MOUSE4"), 0x05)
+        self.assertEqual(resolve_vk_code("MOUSE5"), 0x06)
+        self.assertEqual(resolve_vk_code("VK_0x06"), 0x06)
         self.assertEqual(resolve_vk_code("F8"), 0x77)
         self.assertEqual(resolve_vk_code("UNKNOWN"), 0x56)
+        self.assertEqual(format_vk_name(0x05), "MOUSE4")
+        self.assertEqual(format_vk_name(0x06), "MOUSE5")
+        self.assertEqual(format_vk_name(0xA4), "VK_0xA4")
 
 
 if __name__ == "__main__":

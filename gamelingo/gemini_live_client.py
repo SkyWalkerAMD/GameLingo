@@ -533,6 +533,7 @@ class PersistentLiveListenSession:
         target_lang: str = "zh-CN",
         voice_name: str = "Fola",
         phrases: list[str] | None = None,
+        direction: str = "incoming",
         on_audio_chunk: Callable[[bytes], None] | None = None,
         on_audio_turn_end: Callable[[], None] | None = None,
         on_turn_complete: Callable[[str, str, str], None] | None = None,
@@ -544,6 +545,7 @@ class PersistentLiveListenSession:
         self._target_lang = target_lang
         self._voice_name = voice_name or "Fola"
         self._phrases = list(phrases or [])
+        self._direction = "outgoing" if direction == "outgoing" else "incoming"
         self._on_audio_chunk = on_audio_chunk
         self._on_audio_turn_end = on_audio_turn_end
         self._on_turn_complete = on_turn_complete
@@ -674,12 +676,20 @@ class PersistentLiveListenSession:
     async def _run_one_connection(self, pending_events: list[tuple[str, bytes]]) -> str:
         assert self._in_queue is not None
         headers = {"x-goog-api-key": self._api_key}
-        setup_msg = build_incoming_setup(
-            model=self._model,
-            target_lang=self._target_lang,
-            phrases=self._phrases,
-            voice_name=self._voice_name,
-        )
+        if self._direction == "outgoing":
+            setup_msg = build_outgoing_setup(
+                model=self._model,
+                target_lang=self._target_lang,
+                voice_name=self._voice_name,
+                phrases=self._phrases,
+            )
+        else:
+            setup_msg = build_incoming_setup(
+                model=self._model,
+                target_lang=self._target_lang,
+                phrases=self._phrases,
+                voice_name=self._voice_name,
+            )
         self._emit_status(f"正在连接 {self._model} 长连接...")
         async with websockets.connect(
             WS_ENDPOINT,
@@ -811,3 +821,6 @@ class PersistentLiveListenSession:
                 if exc is not None and stop_reason["value"] not in ("stop", "standby", "rotate"):
                     raise exc
             return stop_reason["value"]
+
+
+PersistentLiveSession = PersistentLiveListenSession

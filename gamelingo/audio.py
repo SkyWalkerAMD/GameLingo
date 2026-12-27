@@ -576,6 +576,109 @@ class LoopbackListener:
             p.terminate()
 
 
+class StreamingMicListener:
+    """Continuous physical microphone capture with streaming VAD for Open Mic (自由麦) mode."""
+
+    def __init__(
+        self,
+        device: AudioDevice,
+        segmenter: StreamingVadSegmenter,
+        on_chunk: Callable[[bytes], None],
+        on_end: Callable[[], None],
+        on_level: Callable[[float], None],
+        on_error: Callable[[str], None],
+        echo_gate: EchoGate | None = None,
+    ) -> None:
+        self._device = device
+        self._segmenter = segmenter
+        self._on_chunk = on_chunk
+        self._on_end = on_end
+        self._on_level = on_level
+        self._on_error = on_error
+        self._echo_gate = echo_gate
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def set_echo_gate(self, echo_gate: EchoGate | None) -> None:
+        self._echo_gate = echo_gate
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run, name="GameLingo-OpenMic", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+
+    def _run(self) -> None:
+        if pyaudio is None:
+            self._on_error("缺少 PyAudioWPatch，无法启动自由麦采集。")
+            return
+
+        p = pyaudio.PyAudio()
+        stream = None
+        was_blocked = False
+        try:
+            src_rate = max(8000, self._device.default_sample_rate)
+            src_ch = max(1, min(2, self._device.max_input_channels))
+            chunk_frames = max(256, int(src_rate * 0.05))  # 50 ms
+
+            stream = p.open(
+                format=pyaudio.paInt16,
+                channels=src_ch,
+                rate=src_rate,
+                frames_per_buffer=chunk_frames,
+                input=True,
+                input_device_index=self._device.index,
+            )
+
+            while not self._stop_event.is_set():
+                try:
+                    raw = stream.read(chunk_frames, exception_on_overflow=False)
+                except OSError as exc:
+                    if not self._stop_event.is_set():
+                        self._on_error(f"自由麦读取中断：{exc}")
+                    break
+                gate = self._echo_gate
+                if gate is not None and gate.is_blocked():
+                    if not was_blocked:
+                        for kind, _data in self._segmenter.flush():
+                            if kind == "end":
+                                self._on_end()
+                        was_blocked = True
+                    self._on_level(0.0)
+                    continue
+                was_blocked = False
+
+                pcm16k = downmix_and_resample_pcm16(raw, src_rate, src_ch, 16000)
+                self._on_level(pcm16_rms(pcm16k))
+                for kind, data in self._segmenter.feed(pcm16k):
+                    if kind == "chunk":
+                        self._on_chunk(data)
+                    elif kind == "end":
+                        self._on_end()
+
+            for kind, _data in self._segmenter.flush():
+                if kind == "end":
+                    self._on_end()
+        except Exception as exc:
+            self._on_error(f"启动自由麦失败：{exc}")
+        finally:
+            self._on_level(0.0)
+            if stream is not None:
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except Exception:
+                    pass
+            p.terminate()
+
+
 class MicPttRecorder:
     """On-demand physical microphone recorder for Push-to-Talk."""
 
