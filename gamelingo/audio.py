@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import queue
 import threading
 import time
 from dataclasses import dataclass
@@ -74,8 +75,9 @@ def prepare_output_pcm16(
     src_rate: int,
     dst_rate: int,
     dst_channels: int,
+    gain: float = 1.0,
 ) -> bytes:
-    """Resample mono PCM16 and duplicate channels to match an output device."""
+    """Resample mono PCM16, apply volume gain, and map channels to match an output device."""
     if not mono_pcm16:
         return b""
     samples = np.frombuffer(mono_pcm16, dtype=np.int16).astype(np.float32)
@@ -86,6 +88,9 @@ def prepare_output_pcm16(
         x_old = np.linspace(0.0, 1.0, num=samples.size, endpoint=False)
         x_new = np.linspace(0.0, 1.0, num=dst_len, endpoint=False)
         samples = np.interp(x_new, x_old, samples)
+    g = max(0.0, min(2.0, float(gain)))
+    if g != 1.0:
+        samples = samples * g
     samples_i16 = np.clip(samples, -32768.0, 32767.0).astype(np.int16)
     ch = max(1, int(dst_channels))
     if ch == 2:
@@ -97,6 +102,42 @@ def prepare_output_pcm16(
         out[:, 1] = samples_i16
         samples_i16 = out.reshape(-1)
     return samples_i16.tobytes()
+
+
+def devices_share_endpoint(loopback_name: str, output_name: str) -> bool:
+    """Return True if a loopback device and playback output point to the same Windows endpoint."""
+    lb = (loopback_name or "").strip().lower()
+    out = (output_name or "").strip().lower()
+    if not lb or not out:
+        return False
+    if lb.endswith("[loopback]"):
+        lb = lb[: -len("[loopback]")].strip()
+    return lb == out
+
+
+class EchoGate:
+    """Thread-safe mute window preventing loopback capture from hearing its own TTS playback."""
+
+    def __init__(self, tail_s: float = 0.28) -> None:
+        self._tail_s = max(0.0, float(tail_s))
+        self._lock = threading.Lock()
+        self._playing = False
+        self._blocked_until = 0.0
+
+    def set_playing(self, active: bool) -> None:
+        with self._lock:
+            self._playing = bool(active)
+            if not active:
+                self._blocked_until = max(self._blocked_until, time.monotonic() + self._tail_s)
+
+    def is_blocked(self) -> bool:
+        with self._lock:
+            return self._playing or (time.monotonic() < self._blocked_until)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._playing = False
+            self._blocked_until = 0.0
 
 
 def list_audio_devices() -> AudioDeviceList:
@@ -258,6 +299,199 @@ class VadSegmenter:
         self._in_speech = False
         self._silent_count = 0
         self._voiced_count = 0
+
+
+class StreamingVadSegmenter:
+    """Low-latency streaming VAD emitting live PCM chunks as speech happens."""
+
+    def __init__(
+        self,
+        threshold: float = 0.015,
+        frame_ms: int = 50,
+        pre_roll_ms: int = 250,
+        silence_ms: int = 600,
+        min_onset_frames: int = 2,
+        max_utterance_s: float = 8.0,
+    ) -> None:
+        self.threshold = float(threshold)
+        self.frame_ms = max(10, int(frame_ms))
+        self.pre_roll_frames = max(1, pre_roll_ms // self.frame_ms)
+        self.silence_frames = max(1, silence_ms // self.frame_ms)
+        self.min_onset_frames = max(1, int(min_onset_frames))
+        self.max_frames = max(self.min_onset_frames + 2, int(max_utterance_s * 1000 / self.frame_ms))
+
+        self._pre_roll: collections.deque[bytes] = collections.deque(maxlen=self.pre_roll_frames)
+        self._pending: list[bytes] = []
+        self._streaming = False
+        self._silent_count = 0
+        self._sent_frames = 0
+
+    def update_params(
+        self,
+        threshold: float,
+        silence_ms: int,
+        max_utterance_s: float = 8.0,
+    ) -> None:
+        self.threshold = float(threshold)
+        self.silence_frames = max(1, silence_ms // self.frame_ms)
+        self.max_frames = max(self.min_onset_frames + 2, int(max_utterance_s * 1000 / self.frame_ms))
+
+    def feed(self, pcm16_16k_frame: bytes) -> list[tuple[str, bytes]]:
+        """Feed one ~50 ms frame; return list of ('chunk', bytes) and/or ('end', b'')."""
+        rms = pcm16_rms(pcm16_16k_frame)
+        is_voiced = rms >= self.threshold
+        events: list[tuple[str, bytes]] = []
+
+        if not self._streaming:
+            if is_voiced:
+                self._pending.append(pcm16_16k_frame)
+                if len(self._pending) >= self.min_onset_frames:
+                    # Speech onset confirmed: flush pre-roll + pending voiced frames immediately
+                    burst = b"".join(list(self._pre_roll) + self._pending)
+                    self._pre_roll.clear()
+                    self._pending.clear()
+                    self._streaming = True
+                    self._silent_count = 0
+                    self._sent_frames = self.min_onset_frames
+                    events.append(("chunk", burst))
+            else:
+                if self._pending:
+                    # Single-frame click/pop rejected; roll back into pre-roll
+                    for f in self._pending:
+                        self._pre_roll.append(f)
+                    self._pending.clear()
+                self._pre_roll.append(pcm16_16k_frame)
+            return events
+
+        # Actively streaming speech
+        events.append(("chunk", pcm16_16k_frame))
+        self._sent_frames += 1
+        if is_voiced:
+            self._silent_count = 0
+        else:
+            self._silent_count += 1
+
+        if self._silent_count >= self.silence_frames or self._sent_frames >= self.max_frames:
+            self._streaming = False
+            self._silent_count = 0
+            self._sent_frames = 0
+            events.append(("end", b""))
+        return events
+
+    def flush(self) -> list[tuple[str, bytes]]:
+        was_streaming = self._streaming
+        self.reset()
+        return [("end", b"")] if was_streaming else []
+
+    def reset(self) -> None:
+        self._pre_roll.clear()
+        self._pending.clear()
+        self._streaming = False
+        self._silent_count = 0
+        self._sent_frames = 0
+
+
+class StreamingLoopbackListener:
+    """WASAPI loopback capture streaming live speech chunks with optional EchoGate."""
+
+    def __init__(
+        self,
+        device: AudioDevice,
+        segmenter: StreamingVadSegmenter,
+        on_chunk: Callable[[bytes], None],
+        on_end: Callable[[], None],
+        on_level: Callable[[float], None],
+        on_error: Callable[[str], None],
+        echo_gate: EchoGate | None = None,
+    ) -> None:
+        self._device = device
+        self._segmenter = segmenter
+        self._on_chunk = on_chunk
+        self._on_end = on_end
+        self._on_level = on_level
+        self._on_error = on_error
+        self._echo_gate = echo_gate
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def set_echo_gate(self, echo_gate: EchoGate | None) -> None:
+        self._echo_gate = echo_gate
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run, name="GameLingo-StreamLoopback", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+
+    def _run(self) -> None:
+        if pyaudio is None:
+            self._on_error("缺少 PyAudioWPatch，无法捕获 WASAPI 回环音频。")
+            return
+
+        p = pyaudio.PyAudio()
+        stream = None
+        was_blocked = False
+        try:
+            src_rate = max(8000, self._device.default_sample_rate)
+            src_ch = max(1, min(8, self._device.max_input_channels))
+            chunk_frames = max(256, int(src_rate * 0.05))  # 50 ms
+
+            stream = p.open(
+                format=pyaudio.paInt16,
+                channels=src_ch,
+                rate=src_rate,
+                frames_per_buffer=chunk_frames,
+                input=True,
+                input_device_index=self._device.index,
+            )
+
+            while not self._stop_event.is_set():
+                try:
+                    raw = stream.read(chunk_frames, exception_on_overflow=False)
+                except OSError as exc:
+                    if not self._stop_event.is_set():
+                        self._on_error(f"回环读取中断：{exc}")
+                    break
+                gate = self._echo_gate
+                if gate is not None and gate.is_blocked():
+                    if not was_blocked:
+                        for kind, _data in self._segmenter.flush():
+                            if kind == "end":
+                                self._on_end()
+                        was_blocked = True
+                    self._on_level(0.0)
+                    continue
+                was_blocked = False
+
+                pcm16k = downmix_and_resample_pcm16(raw, src_rate, src_ch, 16000)
+                self._on_level(pcm16_rms(pcm16k))
+                for kind, data in self._segmenter.feed(pcm16k):
+                    if kind == "chunk":
+                        self._on_chunk(data)
+                    elif kind == "end":
+                        self._on_end()
+
+            for kind, _data in self._segmenter.flush():
+                if kind == "end":
+                    self._on_end()
+        except Exception as exc:
+            self._on_error(f"启动回环捕获失败：{exc}")
+        finally:
+            self._on_level(0.0)
+            if stream is not None:
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except Exception:
+                    pass
+            p.terminate()
 
 
 class LoopbackListener:
@@ -432,7 +666,13 @@ class AudioPlayer:
     def __init__(self) -> None:
         self._lock = threading.Lock()
 
-    def play(self, mono_pcm16: bytes, src_rate: int, device: AudioDevice) -> None:
+    def play(
+        self,
+        mono_pcm16: bytes,
+        src_rate: int,
+        device: AudioDevice,
+        gain: float = 1.0,
+    ) -> None:
         if not mono_pcm16 or pyaudio is None:
             return
         with self._lock:
@@ -441,7 +681,7 @@ class AudioPlayer:
             try:
                 dst_rate = max(8000, device.default_sample_rate)
                 dst_ch = max(1, min(8, device.max_output_channels))
-                payload = prepare_output_pcm16(mono_pcm16, src_rate, dst_rate, dst_ch)
+                payload = prepare_output_pcm16(mono_pcm16, src_rate, dst_rate, dst_ch, gain=gain)
                 stream = p.open(
                     format=pyaudio.paInt16,
                     channels=dst_ch,
@@ -459,3 +699,151 @@ class AudioPlayer:
                     except Exception:
                         pass
                 p.terminate()
+
+
+class StreamingAudioPlayer:
+    """Low-latency chunked PCM16 streaming player for simultaneous voice output."""
+
+    def __init__(
+        self,
+        *,
+        src_rate: int = 24000,
+        echo_gate: EchoGate | None = None,
+        on_error: Callable[[str], None] | None = None,
+    ) -> None:
+        self._src_rate = src_rate
+        self._echo_gate = echo_gate
+        self._on_error = on_error
+        self._queue: queue.Queue[tuple[str, object]] = queue.Queue()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._device: AudioDevice | None = None
+        self._gain: float = 0.9
+        self._enabled: bool = True
+
+    def configure(
+        self,
+        *,
+        device: AudioDevice | None,
+        gain: float,
+        enabled: bool,
+        echo_gate: EchoGate | None = None,
+    ) -> None:
+        with self._lock:
+            self._device = device
+            self._gain = max(0.0, min(2.0, float(gain)))
+            self._enabled = bool(enabled)
+            self._echo_gate = echo_gate
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run, name="GameLingo-StreamPlayer", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._queue.put(("stop", None))
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+
+    def enqueue_chunk(self, pcm24k: bytes) -> None:
+        if not pcm24k or self._stop_event.is_set():
+            return
+        with self._lock:
+            if not self._enabled or self._device is None:
+                return
+        self._queue.put(("chunk", pcm24k))
+
+    def end_turn(self) -> None:
+        if self._stop_event.is_set():
+            return
+        self._queue.put(("end", None))
+
+    def _run(self) -> None:
+        if pyaudio is None:
+            return
+        p = pyaudio.PyAudio()
+        stream = None
+        active_dev_idx: int | None = None
+        active_rate = 48000
+        active_ch = 2
+        active_gate: EchoGate | None = None
+
+        def close_stream() -> None:
+            nonlocal stream, active_dev_idx, active_gate
+            if stream is not None:
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except Exception:
+                    pass
+                stream = None
+            active_dev_idx = None
+            if active_gate is not None:
+                active_gate.set_playing(False)
+                active_gate = None
+
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    kind, payload = self._queue.get(timeout=0.4)
+                except queue.Empty:
+                    if stream is not None:
+                        close_stream()
+                    continue
+
+                if kind == "stop":
+                    break
+                if kind == "end":
+                    close_stream()
+                    continue
+                if kind != "chunk":
+                    continue
+
+                with self._lock:
+                    dev = self._device
+                    gain = self._gain
+                    enabled = self._enabled
+                    gate = self._echo_gate
+
+                if not enabled or dev is None:
+                    close_stream()
+                    continue
+
+                try:
+                    if stream is None or active_dev_idx != dev.index:
+                        close_stream()
+                        active_rate = max(8000, dev.default_sample_rate)
+                        active_ch = max(1, min(8, dev.max_output_channels))
+                        stream = p.open(
+                            format=pyaudio.paInt16,
+                            channels=active_ch,
+                            rate=active_rate,
+                            output=True,
+                            output_device_index=dev.index,
+                        )
+                        active_dev_idx = dev.index
+                        active_gate = gate
+                        if active_gate is not None:
+                            active_gate.set_playing(True)
+
+                    data = prepare_output_pcm16(
+                        payload,  # type: ignore[arg-type]
+                        self._src_rate,
+                        active_rate,
+                        active_ch,
+                        gain=gain,
+                    )
+                    if data:
+                        stream.write(data)
+                except Exception as exc:
+                    close_stream()
+                    if self._on_error:
+                        self._on_error(f"中文语音播报失败：{exc}")
+        finally:
+            close_stream()
+            p.terminate()

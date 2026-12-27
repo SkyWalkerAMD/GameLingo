@@ -156,14 +156,17 @@ class AppConfig:
     preset_name: str = "通用 (Generic)"
     custom_phrases: list[str] = field(default_factory=list)
 
-    # Incoming: teammate voice -> subtitle overlay
+    # Incoming: teammate voice -> Chinese speech + subtitle overlay
     listen_source_lang: str = "auto:asia"
     listen_target_lang: str = "zh-CN"
     loopback_device_name: str = ""
+    listen_speak_enabled: bool = True
+    listen_output_device_name: str = ""
+    listen_volume: float = 0.90
     vad_threshold: float = 0.015
-    silence_ms: int = 650
+    silence_ms: int = 600
     max_utterance_s: float = 8.0
-    min_speech_ms: int = 300
+    min_speech_ms: int = 250
 
     # Outgoing: user mic (PTT) -> translated speech -> virtual mic
     speak_source_lang: str = "cmn-Hans-CN"

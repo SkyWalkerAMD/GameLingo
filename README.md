@@ -4,8 +4,8 @@
 
 ## 功能特点
 
-- **全球 70+ 语言全自动检测（无需手动选队友语言）**：通过 Windows WASAPI 回环抓取任意耳机通道/游戏输出声音，能量 VAD 自动断句并交由 Gemini Live 识别翻译，只在屏幕边缘弹出中文字幕（如 `[听·JA]`、`[听·RU]`、`[听·EN]`），**不播放中文声音、不盖住枪声和脚步声**。
-- **回队友（按键说话 → 目标语言语音送入游戏麦）**：全局 PTT 热键（按住或切换，支持键盘与鼠标侧键）录制物理麦克风，由 Gemini Live 直接返回 24 kHz 语音输出到 **VB-CABLE**，游戏语音输入绑定 `CABLE Output`。
+- **持久 WebSocket 长连接 · 全球 70+ 语言全自动检测**：通过 Windows WASAPI 回环抓取任意耳机/游戏通道音频，流式 VAD 边说边发，**默认同时支持“耳机中文语音播报 + 透明置顶中文字幕浮窗”**，两者均可随时一键开关并实时调节播报音量；自动识别双通道耳机（如 Game + Chat）物理防回声，同设备时自动启用 `EchoGate` 防自反馈门控。
+- **一键总开关 + 回队友（按键说话 → 英文语音进游戏麦）**：顶部 **▶ 一键开启游戏同传** 同时启动听译与 PTT 说译，按住热键说话经 Gemini Live 返回 24 kHz 语音输出到 **VB-CABLE**（游戏语音输入选 `CABLE Output`）。
 - **极简界面、开箱即用**：移除冗余语种、STT 模型与多游戏预设下拉框，统一内置通用游戏术语；修复深色高对比度 dropdown 显示。
 - **安全凭据管理**：Gemini API Key 仅保存在本地 `config.local.json`（已加入 `.gitignore`），通过 `x-goog-api-key` WebSocket 请求头发送（绝不出现在 URL 中），错误日志自动脱敏。
 - **一键打包 Windows `.exe`**：提供本地 PowerShell 5.1 打包脚本与 GitHub Actions 自动构建 Release 工作流。
@@ -41,4 +41,4 @@
 ## 注意事项
 
 - 切勿将 `config.local.json`、`.env` 或任何 API Key 提交到公开仓库。
-- `gamelingo/gcp_client.py` 仍保留在仓库中以便历史参考/扩展，当前 GUI（`v0.4.0`）已精简为纯 Gemini Live 模式（默认 `gemini-live-1`）。
+- `gamelingo/gcp_client.py` 仍保留在仓库中以便历史参考/扩展，当前 GUI（`v0.5.0`）已精简为纯 Gemini Live 持久长连接模式（默认 `gemini-live-1`）。

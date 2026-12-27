@@ -1,45 +1,33 @@
-# VB-CABLE 安装与全游戏防回声路由指南
+# VB-CABLE 安装与全游戏防回声路由指南（v0.5.0）
 
-## 为什么要装 VB-CABLE？
+## 1. 为什么要装 VB-CABLE？
 
-GameLingo 可以不装任何驱动直接完成**听译（英 → 中字幕）**。但如果你希望**回译（你说中文 → 英文语音自动送进游戏麦克风）**，游戏需要一个“能读到程序播放音频”的虚拟麦克风设备，这就是 **VB-CABLE**。
+- **听队友（70+ 语种 → 中文语音播报 + 中文字幕）**：**不需要** VB-CABLE，直接走 Windows WASAPI 回环与耳机输出即可工作。
+- **回队友（你说中文 → 英文语音自动送进游戏麦克风）**：需要 **VB-CABLE** 提供虚拟麦克风 `CABLE Output`。
 
-## 1. 安装 VB-CABLE
+安装方法：下载 [VB-CABLE](https://vb-audio.com/Cable/) 解压到非 `C:` 盘，右键以管理员身份运行 `VBCABLE_Setup_x64.exe` 安装（安装后一般无需重启，点击 GameLingo 的 **刷新音频设备** 即可看到 `CABLE Input` / `CABLE Output`）。
 
-1. 从 VB-Audio 官网下载 VB-CABLE Windows 驱动包（解压到非 `C:` 盘临时目录）。
-2. 右键 **以管理员身份运行** `VBCABLE_Setup_x64.exe` 并安装。
-3. 安装后重启系统（或重新插拔/刷新音频设备），在 GameLingo 点击 **刷新音频设备**，应该能看到：
-   - 播放/TTS 输出列表中出现：`CABLE Input (VB-Audio Virtual Cable)`
-   - 录音/游戏麦克风列表中出现：`CABLE Output (VB-Audio Virtual Cable)`
+## 2. 推荐四路完全隔离配置（双通道耳机，零回声）
 
-## 2. 推荐三路隔离配置（零回声）
+以具备 `Game` + `Chat` 双通道的耳机（如 Sony **INZONE H9 II**）为例：
 
-### 场景 A：耳机分 Game / Chat 通道（如 INZONE H9 II）
+| 位置 | 选项 | 推荐设备 | 作用 |
+| :--- | :--- | :--- | :--- |
+| **Windows 系统默认播放** | 默认输出 | `扬声器 (INZONE H9 II - Game)` | 游戏枪声/脚步 + 队友原声 |
+| **GameLingo → 听队友** | 回环设备 | `扬声器 (INZONE H9 II - Game) [Loopback]` | 捕获游戏里的队友语音 |
+| **GameLingo → 听队友** | 中文播报设备 | `头戴式耳机 (INZONE H9 II - Chat)` | 同一副耳机播放中文同传，**物理零回声** |
+| **GameLingo → 回队友** | 物理麦克风 | `耳机式麦克风 (INZONE H9 II - Chat)` | 按住 PTT 录制你说的话（**绝不选 `CABLE Output`**） |
+| **GameLingo → 回队友** | 虚拟麦输出 | `CABLE Input (VB-Audio Virtual Cable)` | 把翻译后的英文语音送入虚拟声卡 |
+| **游戏内语音设置** | 麦克风输入 | `CABLE Output (VB-Audio Virtual Cable)` | 队友听到翻译后的英文语音 |
 
-如果游戏支持把“队友语音聊天输出”单独选到 Chat 通道：
+## 3. 单通道耳机防自反馈说明
 
-- **游戏主声音（枪声/脚步）** → `INZONE H9 II - Game`
-- **游戏队友语音输出** → `INZONE H9 II - Chat`
-- **GameLingo 回环设备** → `头戴式耳机 (INZONE H9 II - Chat) [Loopback]`（几乎零枪声，识别最干净）
-- **GameLingo 物理麦克风** → `耳机式麦克风 (INZONE H9 II - Chat)`
-- **GameLingo TTS 输出** → `CABLE Input (VB-Audio Virtual Cable)`
-- **游戏语音聊天输入（麦克风）** → `CABLE Output (VB-Audio Virtual Cable)`
+如果你的耳机只有一个播放通道，不得不把 **回环设备** 和 **中文播报设备** 选成同一个设备：
+- GameLingo 会自动检测同端点并显示黄色提示 **`同设备 · 防回声门控已启用`**；
+- 程序在播放中文语音期间及结束后 **280 ms** 自动暂停回环采集（`EchoGate`），防止软件听到自己播出的中文声音进入死循环。
 
-### 场景 B：通过 OBS 独立采集游戏进程音轨
+## 4. 实战微调建议
 
-如果某款游戏不支持分离队友语音输出，但你已经在用 OBS 单独捕获了游戏进程音频：
-
-1. 在 OBS **设置 → 音频 → 高级 → 监听设备** 中选一个不打扰你的输出通道（若只用一路 VB-CABLE，建议把 VB-CABLE 留给**回队友 TTS**，或者再装一个 Voicemeeter / Cable A+B 来分离监听通道）。
-2. 将游戏进程音轨设为**仅监听**或**监听并输出**。
-3. 在 GameLingo 的**回环设备**里选对应的播放设备即可。
-
-### 场景 C：快速测试（暂未装 VB-CABLE）
-
-- **回环设备**选你的耳机输出设备，直接启动 **听译**。
-- **TTS 输出**先选你的耳机，点击 **翻译并播报**，自己先听一下英文语音效果与延迟。
-
-## 3. 防回声注意事项
-
-- 绝不要把 **GameLingo 的物理麦克风** 选成 `CABLE Output`，否则会出现自循环回声。
-- 建议把游戏内语音聊天设为**始终按住/自由麦匹配 GameLingo PTT**，或给 GameLingo 设置与游戏内**不冲突**的热键（例如鼠标侧键 `MOUSE4`/`MOUSE5` 或 `V`/`G`）。
-- 打 FPS 游戏时如果听译设备包含枪声，适当提高 **VAD 阈值**（如 `0.025 ~ 0.045`），减少误识别枪声消耗额度。
+- **枪声/环境音较多时**：适当把 **VAD 阈值** 调高到 `0.025 ~ 0.045`；若队友说话断句偏慢，把 **静音(ms)** 调到 `450 ~ 600`。
+- **独占全屏游戏看不到浮窗**：将游戏显示模式设为**无边框窗口（Borderless）**，或直接开 **耳机播报中文语音**（独占全屏下不受影响）。
+- **绝不要把 `CABLE Input` 设为 Windows 默认播放设备**，也不要把 `CABLE Output` 选进 GameLingo 的物理麦克风。

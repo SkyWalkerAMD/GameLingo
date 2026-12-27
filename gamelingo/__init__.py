@@ -1,4 +1,4 @@
 """GameLingo - Universal real-time bidirectional game voice translator."""
 
 __app_name__ = "GameLingo"
-__version__ = "0.4.1"
+__version__ = "0.5.0"

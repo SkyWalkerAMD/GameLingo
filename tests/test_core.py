@@ -12,8 +12,13 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
+import time
+from gamelingo.app import choose_default_listen_output
 from gamelingo.audio import (
+    EchoGate,
+    StreamingVadSegmenter,
     VadSegmenter,
+    devices_share_endpoint,
     downmix_and_resample_pcm16,
     pcm16_rms,
     prepare_output_pcm16,
@@ -143,6 +148,78 @@ class TestAudioUtils(unittest.TestCase):
         assert utt is not None
         # pre-roll(1) + voiced(4) + silence(3) = 8 frames
         self.assertEqual(len(utt), 8 * len(silent))
+
+    def test_streaming_vad_rejects_single_click_and_streams_real_speech(self) -> None:
+        seg = StreamingVadSegmenter(
+            threshold=0.02,
+            frame_ms=50,
+            pre_roll_ms=100,
+            silence_ms=150,
+            min_onset_frames=2,
+            max_utterance_s=5.0,
+        )
+        silent = bytes(1600)
+        voiced = _make_sine_pcm16(300.0, 0.05, rate=16000, amp=0.3)
+
+        # Single-frame click followed by silence should emit nothing
+        self.assertEqual(seg.feed(silent), [])
+        self.assertEqual(seg.feed(voiced), [])
+        self.assertEqual(seg.feed(silent), [])
+
+        # Two consecutive voiced frames trigger immediate pre-roll + onset burst
+        self.assertEqual(seg.feed(voiced), [])
+        ev = seg.feed(voiced)
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(ev[0][0], "chunk")
+        self.assertGreaterEqual(len(ev[0][1]), 3 * len(silent))
+
+        # Additional voiced frame streams immediately
+        ev2 = seg.feed(voiced)
+        self.assertEqual(len(ev2), 1)
+        self.assertEqual(ev2[0][0], "chunk")
+
+        # 3 silent frames end the utterance
+        self.assertEqual([k for k, _ in seg.feed(silent)], ["chunk"])
+        self.assertEqual([k for k, _ in seg.feed(silent)], ["chunk"])
+        end_ev = seg.feed(silent)
+        self.assertEqual([k for k, _ in end_ev], ["chunk", "end"])
+
+    def test_echo_gate_and_endpoint_isolation(self) -> None:
+        self.assertTrue(
+            devices_share_endpoint(
+                "扬声器 (INZONE H9 II - Game) [Loopback]",
+                "扬声器 (INZONE H9 II - Game)",
+            )
+        )
+        self.assertFalse(
+            devices_share_endpoint(
+                "扬声器 (INZONE H9 II - Game) [Loopback]",
+                "头戴式耳机 (INZONE H9 II - Chat)",
+            )
+        )
+        picked = choose_default_listen_output(
+            "扬声器 (INZONE H9 II - Game) [Loopback]",
+            [
+                "CABLE Input (VB-Audio Virtual Cable)",
+                "扬声器 (INZONE H9 II - Game)",
+                "头戴式耳机 (INZONE H9 II - Chat)",
+            ],
+        )
+        self.assertEqual(picked, "头戴式耳机 (INZONE H9 II - Chat)")
+
+        gate = EchoGate(tail_s=0.08)
+        self.assertFalse(gate.is_blocked())
+        gate.set_playing(True)
+        self.assertTrue(gate.is_blocked())
+        gate.set_playing(False)
+        self.assertTrue(gate.is_blocked())
+        time.sleep(0.11)
+        self.assertFalse(gate.is_blocked())
+
+    def test_prepare_output_applies_gain_and_clips(self) -> None:
+        loud = _make_sine_pcm16(440.0, 0.05, rate=24000, amp=0.5)
+        half = prepare_output_pcm16(loud, 24000, 24000, 1, gain=0.5)
+        self.assertAlmostEqual(pcm16_rms(half), pcm16_rms(loud) * 0.5, places=2)
 
 
 class TestGcpClient(unittest.TestCase):

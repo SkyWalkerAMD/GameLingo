@@ -16,8 +16,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import threading
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 try:
     import websockets
@@ -505,3 +506,308 @@ class GeminiLiveClient:
                 "（请不要填仅限 Translation/STT/TTS 三件套的 Key，改填允许调用 Gemini API 的密钥）。"
             )
         return msg
+
+
+class PersistentLiveListenSession:
+    """Persistent v1beta BidiGenerateContent WebSocket session for low-latency incoming translation.
+
+    Features:
+    - Eager WebSocket connection on start so the first callout has zero handshake delay.
+    - Streams live 16 kHz PCM audio chunks during speech and flushes with audioStreamEnd.
+    - Emits 24 kHz translated Chinese PCM chunks in real time as they arrive (for headset playback).
+    - Emits finalized subtitles + original transcript on turnComplete.
+    - Proactively sleeps after 100 s of silence (under the 120 s server idle timeout, zero idle burn)
+      and seamlessly reconnects on the next speech onset without losing audio.
+    - Rotates to a fresh session after 12 completed turns or GoAway to keep context tokens tiny.
+    """
+
+    IDLE_STANDBY_S = 100.0
+    MAX_TURNS_PER_SESSION = 12
+    MAX_PENDING_BYTES = 16000 * 2 * 10  # 10 s cap while reconnecting
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str = "gemini-live-1",
+        target_lang: str = "zh-CN",
+        voice_name: str = "Fola",
+        phrases: list[str] | None = None,
+        on_audio_chunk: Callable[[bytes], None] | None = None,
+        on_audio_turn_end: Callable[[], None] | None = None,
+        on_turn_complete: Callable[[str, str, str], None] | None = None,
+        on_status: Callable[[str], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
+    ) -> None:
+        self._api_key = (api_key or "").strip()
+        self._model = model
+        self._target_lang = target_lang
+        self._voice_name = voice_name or "Fola"
+        self._phrases = list(phrases or [])
+        self._on_audio_chunk = on_audio_chunk
+        self._on_audio_turn_end = on_audio_turn_end
+        self._on_turn_complete = on_turn_complete
+        self._on_status = on_status
+        self._on_error = on_error
+
+        self._stop_flag = False
+        self._thread: threading.Thread | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._in_queue: asyncio.Queue[tuple[str, bytes]] | None = None
+        self._ready_evt = threading.Event()
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        if websockets is None:
+            if self._on_error:
+                self._on_error("缺少 websockets 依赖，无法建立持久 WebSocket 连接。")
+            return
+        if not self._api_key:
+            if self._on_error:
+                self._on_error("尚未填写 Gemini API Key。")
+            return
+        self._stop_flag = False
+        self._ready_evt.clear()
+        self._thread = threading.Thread(target=self._thread_main, name="GameLingo-LiveWS", daemon=True)
+        self._thread.start()
+        self._ready_evt.wait(timeout=2.0)
+
+    def stop(self) -> None:
+        self._stop_flag = True
+        loop = self._loop
+        q = self._in_queue
+        if loop is not None and q is not None and loop.is_running():
+            loop.call_soon_threadsafe(q.put_nowait, ("stop", b""))
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+        self._thread = None
+        self._loop = None
+        self._in_queue = None
+
+    def feed_audio(self, pcm16k_chunk: bytes) -> None:
+        if self._stop_flag or not pcm16k_chunk:
+            return
+        loop = self._loop
+        q = self._in_queue
+        if loop is not None and q is not None and loop.is_running():
+            loop.call_soon_threadsafe(q.put_nowait, ("audio", pcm16k_chunk))
+
+    def end_utterance(self) -> None:
+        if self._stop_flag:
+            return
+        loop = self._loop
+        q = self._in_queue
+        if loop is not None and q is not None and loop.is_running():
+            loop.call_soon_threadsafe(q.put_nowait, ("end", b""))
+
+    def _emit_status(self, text: str) -> None:
+        if self._on_status:
+            self._on_status(text)
+
+    def _emit_error(self, exc: Exception) -> None:
+        if not self._on_error:
+            return
+        helper = GeminiLiveClient(self._api_key, model=self._model)
+        self._on_error(helper._friendly_error(exc))
+
+    def _thread_main(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        self._in_queue = asyncio.Queue()
+        self._ready_evt.set()
+        try:
+            loop.run_until_complete(self._supervisor())
+        finally:
+            try:
+                pending = asyncio.all_tasks(loop)
+                for t in pending:
+                    t.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            finally:
+                loop.close()
+
+    async def _supervisor(self) -> None:
+        assert self._in_queue is not None
+        pending_events: list[tuple[str, bytes]] = []
+        eager_connect = True
+        backoff = 1.0
+
+        while not self._stop_flag:
+            # If in standby (not eager_connect and nothing buffered), wait for first speech event
+            if not eager_connect and not pending_events:
+                self._emit_status("长连接待机省流中（检测到语音秒连）")
+                kind, data = await self._in_queue.get()
+                if kind == "stop":
+                    return
+                if kind == "audio":
+                    pending_events.append((kind, data))
+                else:
+                    continue
+
+            eager_connect = False
+            try:
+                reason = await self._run_one_connection(pending_events)
+                backoff = 1.0
+                if reason == "stop":
+                    return
+                if reason == "standby":
+                    continue
+                if reason == "rotate":
+                    eager_connect = True
+                    continue
+            except Exception as exc:
+                if self._stop_flag:
+                    return
+                self._emit_error(exc)
+                # Drop stale buffered audio if auth/policy error so we don't spam reconnect
+                err_l = str(exc).lower()
+                if "permission denied" in err_l or "spend cap" in err_l or "api key not valid" in err_l:
+                    pending_events.clear()
+                    await asyncio.sleep(5.0)
+                    continue
+                await asyncio.sleep(backoff)
+                backoff = min(8.0, backoff * 2.0)
+
+    async def _run_one_connection(self, pending_events: list[tuple[str, bytes]]) -> str:
+        assert self._in_queue is not None
+        headers = {"x-goog-api-key": self._api_key}
+        setup_msg = build_incoming_setup(
+            model=self._model,
+            target_lang=self._target_lang,
+            phrases=self._phrases,
+            voice_name=self._voice_name,
+        )
+        self._emit_status(f"正在连接 {self._model} 长连接...")
+        async with websockets.connect(
+            WS_ENDPOINT,
+            additional_headers=headers,
+            open_timeout=15.0,
+            close_timeout=4.0,
+            max_size=8 * 1024 * 1024,
+        ) as ws:
+            await ws.send(json.dumps(setup_msg))
+            raw_ack = await asyncio.wait_for(ws.recv(), timeout=15.0)
+            ack = json.loads(raw_ack)
+            if "error" in ack:
+                raise GcpApiError(redact_secret(str(ack["error"]), self._api_key))
+
+            self._emit_status(f"{self._model} 长连接已就绪（极速流式）")
+
+            rotate_needed = asyncio.Event()
+            stop_reason = {"value": "reconnect"}
+            in_utterance = False
+            completed_turns = 0
+
+            async def send_pcm_chunk(pcm_bytes: bytes) -> None:
+                for i in range(0, len(pcm_bytes), PCM_CHUNK_BYTES):
+                    piece = pcm_bytes[i : i + PCM_CHUNK_BYTES]
+                    msg = {
+                        "realtimeInput": {
+                            "audio": {
+                                "data": base64.b64encode(piece).decode("ascii"),
+                                "mimeType": "audio/pcm;rate=16000",
+                            }
+                        }
+                    }
+                    await ws.send(json.dumps(msg))
+
+            # Drain any speech buffered while connecting
+            while pending_events:
+                kind, data = pending_events.pop(0)
+                if kind == "audio":
+                    in_utterance = True
+                    await send_pcm_chunk(data)
+                elif kind == "end" and in_utterance:
+                    in_utterance = False
+                    await ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
+
+            async def sender() -> None:
+                nonlocal in_utterance
+                while not self._stop_flag:
+                    if rotate_needed.is_set() and not in_utterance:
+                        stop_reason["value"] = "rotate"
+                        await ws.close()
+                        return
+                    try:
+                        kind, data = await asyncio.wait_for(
+                            self._in_queue.get(), timeout=self.IDLE_STANDBY_S
+                        )
+                    except asyncio.TimeoutError:
+                        if not in_utterance:
+                            stop_reason["value"] = "standby"
+                            await ws.close()
+                            return
+                        continue
+
+                    if kind == "stop":
+                        stop_reason["value"] = "stop"
+                        await ws.close()
+                        return
+                    if kind == "rotate_check":
+                        continue
+                    if kind == "audio":
+                        in_utterance = True
+                        try:
+                            await send_pcm_chunk(data)
+                        except Exception:
+                            # Re-queue chunk for seamless reconnect
+                            if sum(len(d) for _, d in pending_events) < self.MAX_PENDING_BYTES:
+                                pending_events.append((kind, data))
+                            raise
+                    elif kind == "end":
+                        if in_utterance:
+                            in_utterance = False
+                            await ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
+
+            async def receiver() -> None:
+                nonlocal completed_turns
+                in_parts: list[str] = []
+                out_parts: list[str] = []
+                detected_lang = ""
+                async for raw in ws:
+                    data = json.loads(raw)
+                    if "error" in data:
+                        raise GcpApiError(redact_secret(str(data["error"]), self._api_key))
+                    if "goAway" in data:
+                        rotate_needed.set()
+                    in_t, out_t, aud, lang, done = parse_server_content(data, want_audio=True)
+                    if in_t:
+                        in_parts.append(in_t)
+                    if out_t:
+                        out_parts.append(out_t)
+                    if lang and not detected_lang:
+                        detected_lang = lang
+                    if aud and self._on_audio_chunk:
+                        self._on_audio_chunk(aud)
+                    if done:
+                        orig = "".join(in_parts).strip()
+                        trans = "".join(out_parts).strip()
+                        lang_final = detected_lang
+                        in_parts.clear()
+                        out_parts.clear()
+                        detected_lang = ""
+                        if self._on_audio_turn_end:
+                            self._on_audio_turn_end()
+                        if (trans or orig) and self._on_turn_complete:
+                            self._on_turn_complete(orig, trans, lang_final)
+                        completed_turns += 1
+                        if completed_turns >= self.MAX_TURNS_PER_SESSION:
+                            rotate_needed.set()
+                            self._in_queue.put_nowait(("rotate_check", b""))
+
+            send_task = asyncio.create_task(sender())
+            recv_task = asyncio.create_task(receiver())
+            done_tasks, pending_tasks = await asyncio.wait(
+                {send_task, recv_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for t in pending_tasks:
+                t.cancel()
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+            for t in done_tasks:
+                exc = t.exception()
+                if exc is not None and stop_reason["value"] not in ("stop", "standby", "rotate"):
+                    raise exc
+            return stop_reason["value"]
