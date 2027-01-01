@@ -174,7 +174,7 @@ class AppConfig:
     listen_speech_prob: float = 0.50
     vad_threshold: float = 0.015
     silence_ms: int = 600
-    max_utterance_s: float = 8.0
+    max_utterance_s: float = 15.0
     min_speech_ms: int = 250
 
     # Outgoing: user mic (Open Mic or PTT) -> translated speech -> virtual mic

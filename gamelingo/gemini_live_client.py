@@ -769,6 +769,20 @@ class PersistentLiveListenSession:
                     }
                     await ws.send(json.dumps(msg))
 
+            async def flush_continuous_clock() -> None:
+                """Advance gemini-4-live-translate's internal lookahead clock with trailing silence.
+
+                Aborts immediately if new speech arrives in _in_queue so back-to-back sentences
+                never suffer added latency.
+                """
+                silent_100ms = bytes(PCM_CHUNK_BYTES)
+                # 24 chunks * 100 ms = 2.4 s of silent audio clock paced at ~2x realtime
+                for _ in range(24):
+                    if self._stop_flag or not self._in_queue.empty():
+                        return
+                    await send_pcm_chunk(silent_100ms)
+                    await asyncio.sleep(0.045)
+
             # Drain any speech buffered while connecting
             while pending_events:
                 kind, data = pending_events.pop(0)
@@ -777,7 +791,10 @@ class PersistentLiveListenSession:
                     await send_pcm_chunk(data)
                 elif kind == "end" and in_utterance:
                     in_utterance = False
-                    await ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
+                    if self._model == "gemini-4-live-translate":
+                        await flush_continuous_clock()
+                    else:
+                        await ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
 
             async def sender() -> None:
                 nonlocal in_utterance
@@ -815,7 +832,10 @@ class PersistentLiveListenSession:
                     elif kind == "end":
                         if in_utterance:
                             in_utterance = False
-                            await ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
+                            if self._model == "gemini-4-live-translate":
+                                await flush_continuous_clock()
+                            else:
+                                await ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
 
             async def receiver() -> None:
                 nonlocal completed_turns
@@ -852,8 +872,10 @@ class PersistentLiveListenSession:
                     in_t, out_t, aud, lang, done = parse_server_content(data, want_audio=True)
                     if in_t:
                         in_parts.append(in_t)
+                        silent_audio_streak = 0
                     if out_t:
                         out_parts.append(out_t)
+                        silent_audio_streak = 0
                     if lang and not detected_lang:
                         detected_lang = lang
 
@@ -861,7 +883,8 @@ class PersistentLiveListenSession:
                         if is_continuous_translate:
                             # gemini-4-live-translate streams continuous silent PCM padding and
                             # rarely emits turnComplete; gate silence chunks so EchoGate releases
-                            # and subtitles/logs flush promptly after each spoken sentence.
+                            # cleanly while waiting ~1.25s (5 silent chunks) before flushing text
+                            # so mid-sentence breaths never split a sentence in two.
                             rms = _pcm16_rms_fast(aud)
                             if rms >= 0.003:
                                 speaking_audio = True
@@ -873,13 +896,16 @@ class PersistentLiveListenSession:
                                 if silent_audio_streak == 1:
                                     if (not self._suppress_audio) and self._on_audio_chunk:
                                         self._on_audio_chunk(aud)
-                                else:
+                                elif silent_audio_streak == 2:
+                                    if (not self._suppress_audio) and self._on_audio_turn_end:
+                                        self._on_audio_turn_end()
+                                elif silent_audio_streak >= 5:
                                     speaking_audio = False
                                     silent_audio_streak = 0
                                     _flush_turn()
                             elif in_parts or out_parts:
                                 silent_audio_streak += 1
-                                if silent_audio_streak >= 2:
+                                if silent_audio_streak >= 5:
                                     silent_audio_streak = 0
                                     _flush_turn()
                         else:

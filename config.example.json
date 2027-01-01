@@ -19,7 +19,7 @@
   "listen_speech_prob": 0.50,
   "vad_threshold": 0.015,
   "silence_ms": 600,
-  "max_utterance_s": 8.0,
+  "max_utterance_s": 15.0,
   "min_speech_ms": 250,
   "speak_source_lang": "cmn-Hans-CN",
   "speak_target_lang": "en",
