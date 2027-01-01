@@ -37,8 +37,10 @@ class SubtitleOverlay:
         x: int | None = None,
         y: int | None = None,
         on_position_change=None,
+        ui_scale: float = 1.0,
     ) -> None:
         self._master = master
+        self._scale = max(1.0, float(ui_scale))
         self._opacity = opacity
         self._font_size = font_size
         self._max_lines = max(1, int(max_lines))
@@ -61,18 +63,23 @@ class SubtitleOverlay:
 
         screen_w = master.winfo_screenwidth()
         screen_h = master.winfo_screenheight()
-        width = min(820, max(520, int(screen_w * 0.44)))
+        s = self._scale
+        self._min_w = int(520 * s)
+        width = min(int(820 * s), max(self._min_w, int(screen_w * 0.44)))
         init_x = x if x is not None else (screen_w - width) // 2
-        init_y = y if y is not None else max(40, screen_h - 210)
-        self.win.geometry(f"{width}x150+{init_x}+{init_y}")
+        init_y = y if y is not None else max(int(40 * s), screen_h - int(210 * s))
+        # Keep a remembered position on screen even if DPI or resolution changed since it was saved.
+        init_x = max(0, min(int(init_x), max(0, screen_w - int(120 * s))))
+        init_y = max(0, min(int(init_y), max(0, screen_h - int(60 * s))))
+        self.win.geometry(f"{width}x{int(150 * s)}+{init_x}+{init_y}")
 
         self._outer = tk.Frame(
             self.win,
             bg="#0f172a",
             highlightbackground="#334155",
             highlightthickness=1,
-            padx=14,
-            pady=10,
+            padx=int(14 * s),
+            pady=int(10 * s),
         )
         self._outer.pack(fill="both", expand=True)
 
@@ -234,7 +241,7 @@ class SubtitleOverlay:
                     bg="#0f172a",
                     anchor="w",
                     justify="left",
-                    wraplength=max(420, self.win.winfo_width() - 40),
+                    wraplength=max(int(420 * self._scale), self.win.winfo_width() - int(40 * self._scale)),
                 ).pack(fill="x")
 
                 if self._show_original and entry.original:
@@ -246,12 +253,12 @@ class SubtitleOverlay:
                         bg="#0f172a",
                         anchor="w",
                         justify="left",
-                        wraplength=max(420, self.win.winfo_width() - 56),
+                        wraplength=max(int(420 * self._scale), self.win.winfo_width() - int(56 * self._scale)),
                     ).pack(fill="x")
 
         self.win.update_idletasks()
-        needed_h = max(92, self._outer.winfo_reqheight() + 4)
-        w = max(520, self.win.winfo_width())
+        needed_h = max(int(92 * self._scale), self._outer.winfo_reqheight() + 4)
+        w = max(self._min_w, self.win.winfo_width())
         self.win.geometry(f"{w}x{needed_h}+{self.win.winfo_x()}+{self.win.winfo_y()}")
 
     def _tick_cleanup(self) -> None:

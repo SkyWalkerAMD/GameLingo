@@ -57,6 +57,7 @@ from gamelingo.gemini_live_client import (
     parse_server_content,
 )
 from gamelingo.hotkey import format_vk_name, resolve_vk_code
+from gamelingo.ui_scale import px, scale_from_dpi, short_device_name
 from gamelingo.vad import (
     SileroVadDetector,
     is_neural_vad_available,
@@ -588,6 +589,24 @@ class TestGeminiLiveClient(unittest.TestCase):
         self.assertNotIn(secret, msg_cap)
         self.assertIn("Spend cap", msg_cap)
         self.assertNotIn("没有调用 Gemini API 的权限", msg_cap)
+
+
+class TestUiScale(unittest.TestCase):
+    def test_scale_from_dpi_and_px(self) -> None:
+        self.assertEqual(scale_from_dpi(96), 1.0)
+        self.assertEqual(scale_from_dpi(144), 1.5)
+        self.assertEqual(scale_from_dpi(192), 2.0)
+        self.assertEqual(scale_from_dpi(72), 1.0)  # never shrink below 100%
+        self.assertEqual(scale_from_dpi(960), 3.0)  # clamp absurd values
+        self.assertEqual(scale_from_dpi("bad"), 1.0)
+        self.assertEqual(px(2.0, 14), 28)
+        self.assertEqual(px(1.5, 11), 16)
+
+    def test_short_device_name(self) -> None:
+        self.assertEqual(short_device_name("扬声器 (INZONE H9 II - Game) [Loopback]"), "INZONE H9 II - Game")
+        self.assertEqual(short_device_name("CABLE Input (VB-Audio Virtual Cable)"), "VB-Audio Virtual Cable")
+        self.assertEqual(short_device_name("Speakers"), "Speakers")
+        self.assertEqual(short_device_name(""), "未选择")
 
 
 class TestHotkey(unittest.TestCase):

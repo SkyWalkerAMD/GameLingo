@@ -9,6 +9,7 @@ from tkinter import messagebox, ttk
 from typing import Callable
 
 from .gcp_client import GcpApiError, extract_pcm_from_wav
+from .ui_scale import get_ui_scale, px
 from .voices import (
     TTS_ENGINE_CHOICES,
     TTS_STYLE_PRESETS,
@@ -49,8 +50,9 @@ class VoiceStudioDialog(tk.Toplevel):
     ) -> None:
         super().__init__(parent)
         self.title("GameLingo 音色工坊 · 鸣濑白羽风定制 & 2,000+ 真人音色库")
-        self.geometry("820x620")
-        self.minsize(740, 540)
+        self._s = get_ui_scale(self)
+        self.geometry(f"{px(self._s, 860)}x{px(self._s, 640)}")
+        self.minsize(px(self._s, 760), px(self._s, 560))
         self.configure(bg="#0b1120")
         self.transient(parent)  # type: ignore[arg-type]
 
@@ -198,10 +200,10 @@ class VoiceStudioDialog(tk.Toplevel):
         self.tv_prompted.heading("name", text="名称")
         self.tv_prompted.heading("lang", text="语言")
         self.tv_prompted.heading("desc", text="说明")
-        self.tv_prompted.column("id", width=180, anchor="w")
-        self.tv_prompted.column("name", width=170, anchor="w")
-        self.tv_prompted.column("lang", width=65, anchor="center")
-        self.tv_prompted.column("desc", width=310, anchor="w")
+        self.tv_prompted.column("id", width=px(self._s, 180), anchor="w")
+        self.tv_prompted.column("name", width=px(self._s, 170), anchor="w")
+        self.tv_prompted.column("lang", width=px(self._s, 65), anchor="center")
+        self.tv_prompted.column("desc", width=px(self._s, 310), anchor="w")
         self.tv_prompted.pack(fill="both", expand=True)
 
         pbtns = ttk.Frame(saved, style="Card.TFrame")
@@ -233,11 +235,11 @@ class VoiceStudioDialog(tk.Toplevel):
         self.tv_lib.heading("pitch", text="音调")
         self.tv_lib.heading("persona", text="人设")
         self.tv_lib.heading("desc", text="描述")
-        self.tv_lib.column("id", width=130, anchor="w")
-        self.tv_lib.column("name", width=120, anchor="w")
-        self.tv_lib.column("pitch", width=60, anchor="center")
-        self.tv_lib.column("persona", width=140, anchor="w")
-        self.tv_lib.column("desc", width=290, anchor="w")
+        self.tv_lib.column("id", width=px(self._s, 130), anchor="w")
+        self.tv_lib.column("name", width=px(self._s, 120), anchor="w")
+        self.tv_lib.column("pitch", width=px(self._s, 60), anchor="center")
+        self.tv_lib.column("persona", width=px(self._s, 140), anchor="w")
+        self.tv_lib.column("desc", width=px(self._s, 290), anchor="w")
         self.tv_lib.pack(fill="both", expand=True, pady=(6, 0))
 
         lbtns = ttk.Frame(parent, style="Card.TFrame")

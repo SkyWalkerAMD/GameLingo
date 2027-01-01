@@ -43,6 +43,7 @@ from .gcp_client import GcpApiError
 from .gemini_live_client import GeminiLiveClient, PersistentLiveSession
 from .hotkey import GlobalHotkeyWatcher, capture_next_pressed_key, is_running_as_admin
 from .overlay import SubtitleOverlay
+from .ui_scale import enable_windows_dpi_awareness, get_ui_scale, px, short_device_name
 from .vad import try_create_silero_detector
 from .voice_studio import VoiceStudioDialog
 from .voices import (
@@ -244,8 +245,15 @@ class GameLingoApp:
 
         self.root = tk.Tk()
         self.root.title(f"{__app_name__} v{__version__} - Gemini Live 全球 70+ 语言实时双向同传")
-        self.root.geometry("1010x850")
-        self.root.minsize(910, 760)
+        self._ui_scale = get_ui_scale(self.root)
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        win_w = min(self._px(980), int(screen_w * 0.94))
+        win_h = min(self._px(760), int(screen_h * 0.90))
+        pos_x = max(0, (screen_w - win_w) // 2)
+        pos_y = max(0, (screen_h - win_h) // 3)
+        self.root.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+        self.root.minsize(min(self._px(840), win_w), min(self._px(620), win_h))
         self.root.configure(bg="#0b1120")
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -264,6 +272,7 @@ class GameLingoApp:
             x=self.cfg.overlay_x,
             y=self.cfg.overlay_y,
             on_position_change=self._on_overlay_moved,
+            ui_scale=self._ui_scale,
         )
         if not self.cfg.overlay_enabled:
             self.overlay.set_visible(False)
@@ -275,11 +284,11 @@ class GameLingoApp:
         self._hotkey_watcher.start()
         self._poll_ui_queue()
         if self._neural_vad_ready and self.var_neural_vad.get():
-            self._log("就绪：v0.9.0 已启用双路 AI 人声过滤（Silero VAD）+ 音色工坊（鸣濑白羽定制声线 & 2,000+ 真人音色库）。")
+            self._log(f"就绪：v{__version__} 已启用 AI 人声过滤（Silero VAD）。在「设置」页可调整设备、热键与音色。")
         elif self._neural_vad_ready:
-            self._log("就绪：v0.9.0 当前处于音量阈值模式（可随时勾选顶部「AI 人声过滤」）。")
+            self._log(f"就绪：v{__version__} 当前处于音量阈值模式（可在「设置」页勾选「AI 人声过滤」）。")
         else:
-            self._log("就绪：v0.9.0 未加载 ONNX 人声模型，已自动回退至音量阈值模式。")
+            self._log(f"就绪：v{__version__} 未加载 ONNX 人声模型，已自动回退至音量阈值模式。")
         if not is_running_as_admin():
             self._log("提示：如在反作弊/管理员权限游戏内全局热键不响应，右键以管理员身份运行 GameLingo 即可。")
 
@@ -288,61 +297,89 @@ class GameLingoApp:
             return "gemini-4-live-translate"
         return "gemini-live-1"
 
+    def _px(self, value: float) -> int:
+        """Scale a 96-DPI design pixel value to the current monitor DPI."""
+        return px(self._ui_scale, value)
+
     def _setup_styles(self) -> None:
         style = ttk.Style(self.root)
         try:
             style.theme_use("clam")
         except tk.TclError:
             pass
+        P = self._px
         bg = "#0b1120"
         card = "#111827"
+        field = "#0f172a"
+        edge = "#1e293b"
         fg = "#e5e7eb"
+        muted = "#94a3b8"
         accent = "#0ea5e9"
-        style.configure(".", background=bg, foreground=fg, font=("Microsoft YaHei UI", 9))
+        ui = "Microsoft YaHei UI"
+
+        style.configure(".", background=bg, foreground=fg, font=(ui, 10))
         style.configure("TFrame", background=bg)
         style.configure("Card.TFrame", background=card)
         style.configure("TLabel", background=bg, foreground=fg)
         style.configure("Card.TLabel", background=card, foreground=fg)
-        style.configure("Muted.TLabel", background=card, foreground="#94a3b8", font=("Microsoft YaHei UI", 8))
-        style.configure("Auto.TLabel", background=card, foreground="#38bdf8", font=("Microsoft YaHei UI", 9, "bold"))
-        style.configure("Good.TLabel", background=card, foreground="#4ade80", font=("Microsoft YaHei UI", 8, "bold"))
-        style.configure("Warn.TLabel", background=card, foreground="#fbbf24", font=("Microsoft YaHei UI", 8, "bold"))
-        style.configure("Error.TLabel", background=card, foreground="#f87171", font=("Microsoft YaHei UI", 8, "bold"))
-        style.configure("Title.TLabel", background=bg, foreground="#f8fafc", font=("Microsoft YaHei UI", 14, "bold"))
-        style.configure("Sub.TLabel", background=bg, foreground="#94a3b8", font=("Microsoft YaHei UI", 9))
-        style.configure("TLabelframe", background=card, foreground="#7dd3fc", bordercolor="#1e293b")
-        style.configure("TLabelframe.Label", background=card, foreground="#7dd3fc", font=("Microsoft YaHei UI", 9, "bold"))
-        style.configure("TButton", background="#1e293b", foreground="#f8fafc", padding=(10, 5), borderwidth=0)
+        style.configure("Muted.TLabel", background=card, foreground=muted, font=(ui, 9))
+        style.configure("BgMuted.TLabel", background=bg, foreground=muted, font=(ui, 9))
+        style.configure("Auto.TLabel", background=card, foreground="#38bdf8", font=(ui, 10, "bold"))
+        style.configure("Good.TLabel", background=card, foreground="#4ade80", font=(ui, 9, "bold"))
+        style.configure("Warn.TLabel", background=card, foreground="#fbbf24", font=(ui, 9, "bold"))
+        style.configure("Error.TLabel", background=card, foreground="#f87171", font=(ui, 9, "bold"))
+        style.configure("Title.TLabel", background=bg, foreground="#f8fafc", font=(ui, 17, "bold"))
+        style.configure("Version.TLabel", background=bg, foreground="#38bdf8", font=(ui, 10, "bold"))
+        style.configure("Sub.TLabel", background=bg, foreground=muted, font=(ui, 10))
+        style.configure("StatusTitle.TLabel", background=card, foreground="#f8fafc", font=(ui, 12, "bold"))
+        style.configure("StatusOn.TLabel", background=card, foreground="#4ade80", font=(ui, 11, "bold"))
+        style.configure("StatusHot.TLabel", background=card, foreground="#fbbf24", font=(ui, 11, "bold"))
+        style.configure("StatusOff.TLabel", background=card, foreground="#64748b", font=(ui, 11, "bold"))
+        style.configure("Detail.TLabel", background=card, foreground=muted, font=(ui, 9))
+        style.configure("TLabelframe", background=card, foreground="#7dd3fc", bordercolor=edge)
+        style.configure("TLabelframe.Label", background=card, foreground="#7dd3fc", font=(ui, 10, "bold"))
+
+        style.configure("TButton", background=edge, foreground="#f8fafc", padding=(P(12), P(6)), borderwidth=0, focuscolor=edge)
         style.map("TButton", background=[("active", "#334155")])
-        style.configure("Primary.TButton", background="#10b981", foreground="#022c22", padding=(14, 6), font=("Microsoft YaHei UI", 10, "bold"))
+        style.configure("Primary.TButton", background="#10b981", foreground="#022c22", padding=(P(20), P(10)), font=(ui, 12, "bold"), focuscolor="#10b981")
         style.map("Primary.TButton", background=[("active", "#34d399")])
-        style.configure("Accent.TButton", background=accent, foreground="#082f49", font=("Microsoft YaHei UI", 9, "bold"))
+        style.configure("HeroStop.TButton", background="#b91c1c", foreground="#fef2f2", padding=(P(20), P(10)), font=(ui, 12, "bold"), focuscolor="#b91c1c")
+        style.map("HeroStop.TButton", background=[("active", "#dc2626")])
+        style.configure("Accent.TButton", background=accent, foreground="#082f49", padding=(P(14), P(7)), font=(ui, 10, "bold"), focuscolor=accent)
         style.map("Accent.TButton", background=[("active", "#38bdf8")])
-        style.configure("Danger.TButton", background="#b91c1c", foreground="#fef2f2", padding=(12, 6), font=("Microsoft YaHei UI", 9, "bold"))
+        style.configure("Danger.TButton", background="#b91c1c", foreground="#fef2f2", padding=(P(14), P(7)), font=(ui, 10, "bold"), focuscolor="#b91c1c")
         style.map("Danger.TButton", background=[("active", "#dc2626")])
-        style.configure("TCheckbutton", background=card, foreground=fg)
+
+        style.configure("TCheckbutton", background=card, foreground=fg, indicatorsize=P(13), indicatormargin=(0, 0, P(6), 0))
         style.map("TCheckbutton", background=[("active", card)])
-        style.configure("TCombobox", fieldbackground="#0f172a", background="#1e293b", foreground="#f8fafc", arrowcolor="#e2e8f0")
+        style.configure("TCombobox", fieldbackground=field, background=edge, foreground="#f8fafc", arrowcolor="#e2e8f0", arrowsize=P(13), padding=(P(4), P(2)))
         style.map(
             "TCombobox",
-            fieldbackground=[("readonly", "#0f172a"), ("disabled", "#1e293b")],
+            fieldbackground=[("readonly", field), ("disabled", edge)],
             foreground=[("readonly", "#f8fafc"), ("disabled", "#64748b")],
             selectbackground=[("readonly", "#0284c7")],
             selectforeground=[("readonly", "#f8fafc")],
         )
-        style.configure("TEntry", fieldbackground="#0f172a", foreground="#f8fafc", insertcolor="#f8fafc")
-        style.configure("TSpinbox", fieldbackground="#0f172a", foreground="#f8fafc", background="#1e293b", arrowcolor="#e2e8f0")
-        style.configure("Horizontal.TProgressbar", troughcolor="#1e293b", background="#38bdf8", thickness=10)
-        style.configure("TNotebook", background=bg, borderwidth=0)
-        style.configure("TNotebook.Tab", background="#1e293b", foreground="#cbd5e1", padding=(10, 5))
+        style.configure("TEntry", fieldbackground=field, foreground="#f8fafc", insertcolor="#f8fafc", padding=(P(4), P(3)))
+        style.configure("TSpinbox", fieldbackground=field, foreground="#f8fafc", background=edge, arrowcolor="#e2e8f0", arrowsize=P(11), padding=(P(4), P(2)))
+        style.configure("Vertical.TScrollbar", background=edge, troughcolor=bg, bordercolor=bg, arrowcolor="#cbd5e1", arrowsize=P(14), gripcount=0)
+        style.map("Vertical.TScrollbar", background=[("active", "#334155")])
+
+        style.configure("Horizontal.TProgressbar", troughcolor=edge, background="#38bdf8", thickness=P(10), borderwidth=0)
+        style.configure("Listen.Horizontal.TProgressbar", troughcolor=edge, background="#38bdf8", thickness=P(12), borderwidth=0)
+        style.configure("Mic.Horizontal.TProgressbar", troughcolor=edge, background="#4ade80", thickness=P(12), borderwidth=0)
+
+        style.configure("TNotebook", background=bg, borderwidth=0, tabmargins=(P(2), P(4), P(2), 0))
+        style.configure("TNotebook.Tab", background=edge, foreground="#cbd5e1", padding=(P(22), P(7)), font=(ui, 11, "bold"), borderwidth=0)
         style.map("TNotebook.Tab", background=[("selected", "#0284c7")], foreground=[("selected", "#ffffff")])
-        style.configure("Treeview", background="#0f172a", foreground="#e2e8f0", fieldbackground="#0f172a", rowheight=22)
+        style.configure("Treeview", background=field, foreground="#e2e8f0", fieldbackground=field, rowheight=P(24))
         style.map("Treeview", background=[("selected", "#0284c7")], foreground=[("selected", "#ffffff")])
-        style.configure("Treeview.Heading", background="#1e293b", foreground="#7dd3fc", font=("Microsoft YaHei UI", 8, "bold"))
-        self.root.option_add("*TCombobox*Listbox.background", "#0f172a")
+        style.configure("Treeview.Heading", background=edge, foreground="#7dd3fc", font=(ui, 9, "bold"))
+        self.root.option_add("*TCombobox*Listbox.background", field)
         self.root.option_add("*TCombobox*Listbox.foreground", "#f8fafc")
         self.root.option_add("*TCombobox*Listbox.selectBackground", "#0284c7")
         self.root.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
+        self.root.option_add("*TCombobox*Listbox.font", (ui, 10))
 
     def _build_vars(self, model_id: str) -> None:
         self.var_gemini_key = tk.StringVar(value=self.cfg.gemini_api_key)
@@ -377,179 +414,271 @@ class GameLingoApp:
         self.var_test_text = tk.StringVar(value="有一队敌人来了。")
         self.var_show_key = tk.BooleanVar(value=False)
 
+    def _make_scale(self, parent: tk.Misc, *, from_: float, to: float, resolution: float, variable: tk.Variable, command) -> tk.Scale:
+        P = self._px
+        return tk.Scale(
+            parent,
+            from_=from_,
+            to=to,
+            resolution=resolution,
+            orient="horizontal",
+            variable=variable,
+            bg="#111827",
+            fg="#e5e7eb",
+            activebackground="#38bdf8",
+            troughcolor="#334155",
+            highlightthickness=0,
+            bd=1,
+            sliderrelief="raised",
+            font=("Microsoft YaHei UI", 9),
+            width=P(12),
+            sliderlength=P(24),
+            length=P(150),
+            command=command,
+        )
+
     def _build_ui(self) -> None:
-        pad = {"padx": 14, "pady": 5}
+        P = self._px
 
-        # Header
         header = ttk.Frame(self.root)
-        header.pack(fill="x", padx=14, pady=(10, 4))
-        ttk.Label(header, text=f"{__app_name__} v{__version__}", style="Title.TLabel").pack(side="left")
-        ttk.Label(
-            header,
-            text="  音色工坊(白羽定制+2000真人声) · 双路 Silero AI 降噪 · 70+ 语言同传",
-            style="Sub.TLabel",
-        ).pack(side="left", pady=(4, 0))
-        self.btn_refresh = ttk.Button(
-            header, text="刷新音频设备", command=lambda: self._refresh_devices(force_reinit=True)
-        )
-        self.btn_refresh.pack(side="right")
+        header.pack(fill="x", padx=P(18), pady=(P(12), P(2)))
+        ttk.Label(header, text=__app_name__, style="Title.TLabel").pack(side="left")
+        ttk.Label(header, text=f"v{__version__}", style="Version.TLabel").pack(side="left", padx=(P(8), 0), pady=(P(7), 0))
+        ttk.Label(header, text="Gemini Live 实时双向游戏同传", style="Sub.TLabel").pack(side="left", padx=(P(16), 0), pady=(P(7), 0))
 
-        # Master one-click action bar
-        actions = ttk.Frame(self.root, style="Card.TFrame", padding=10)
-        actions.pack(fill="x", **pad)
-        self.btn_master = ttk.Button(
-            actions, text="▶ 一键开启游戏同传", style="Primary.TButton", command=self._toggle_master
-        )
-        self.btn_master.pack(side="left", padx=(0, 10))
-        self.btn_listen = ttk.Button(actions, text="仅听译", style="Accent.TButton", command=self._toggle_listen)
-        self.btn_listen.pack(side="left", padx=(0, 6))
-        self.btn_speak = ttk.Button(actions, text="仅说译", style="Accent.TButton", command=self._toggle_speak)
-        self.btn_speak.pack(side="left", padx=(0, 10))
-        ttk.Button(actions, text="保存配置", command=self._save_from_ui).pack(side="left", padx=(0, 6))
-        ttk.Button(actions, text="一键测试 Gemini Live", command=self._run_api_self_test).pack(side="left")
-        self.lbl_state = ttk.Label(actions, text="待机中", style="Muted.TLabel")
-        self.lbl_state.pack(side="right")
+        # Bottom status line shows the latest log entry on every tab (e.g. self-test results from Settings).
+        status_bar = ttk.Frame(self.root)
+        status_bar.pack(side="bottom", fill="x", padx=P(18), pady=(0, P(8)))
+        self.lbl_last_log = ttk.Label(status_bar, text="", style="BgMuted.TLabel", anchor="w", width=1)
+        self.lbl_last_log.pack(side="left", fill="x", expand=True)
 
-        # Card 1: Credentials & Model
-        api_card = ttk.Labelframe(self.root, text="1. Gemini Live 凭据与模型（内置通用游戏术语）", padding=9)
-        api_card.pack(fill="x", **pad)
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill="both", expand=True, padx=P(14), pady=(P(6), P(6)))
+        home = ttk.Frame(self.notebook, padding=(P(4), P(12), P(4), P(4)))
+        settings_host = ttk.Frame(self.notebook)
+        self.notebook.add(home, text="主页")
+        self.notebook.add(settings_host, text="设置")
+
+        self._build_home_tab(home)
+        self._build_settings_tab(self._make_scrollable(settings_host))
+
+    def _build_home_tab(self, parent: ttk.Frame) -> None:
+        P = self._px
+
+        ctrl = ttk.Frame(parent, style="Card.TFrame", padding=(P(16), P(14)))
+        ctrl.pack(fill="x")
+        self.btn_master = ttk.Button(ctrl, text="▶ 一键开启游戏同传", style="Primary.TButton", command=self._toggle_master)
+        self.btn_master.pack(side="left")
+        self.btn_listen = ttk.Button(ctrl, text="仅听译", style="Accent.TButton", command=self._toggle_listen)
+        self.btn_listen.pack(side="left", padx=(P(16), P(8)))
+        self.btn_speak = ttk.Button(ctrl, text="仅说译", style="Accent.TButton", command=self._toggle_speak)
+        self.btn_speak.pack(side="left")
+        self.lbl_state = ttk.Label(ctrl, text="待机中", style="Muted.TLabel", anchor="e")
+        self.lbl_state.pack(side="right", padx=(P(12), 0))
+
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=(P(10), 0))
+        row.columnconfigure(0, weight=1, uniform="status")
+        row.columnconfigure(1, weight=1, uniform="status")
+        self._listen_status = self._build_status_card(row, 0, "听队友", "Listen.Horizontal.TProgressbar", "人声")
+        self._speak_status = self._build_status_card(row, 1, "回队友", "Mic.Horizontal.TProgressbar", "麦克风")
+        self.pb_listen = self._listen_status["pb"]
+        self.pb_mic = self._speak_status["pb"]
+
+        log_card = ttk.Labelframe(parent, text="实时对话记录", padding=P(8))
+        log_card.pack(fill="both", expand=True, pady=(P(10), 0))
+        self.txt_log = scrolledtext.ScrolledText(
+            log_card,
+            bg="#0f172a",
+            fg="#e2e8f0",
+            insertbackground="#f8fafc",
+            font=("Consolas", 10),
+            wrap="word",
+            relief="flat",
+            padx=P(6),
+            pady=P(4),
+            height=8,
+        )
+        self.txt_log.pack(fill="both", expand=True)
+        self.txt_log.configure(state="disabled")
+
+    def _build_status_card(self, parent: ttk.Frame, col: int, title: str, pb_style: str, meter_label: str) -> dict:
+        P = self._px
+        card = ttk.Frame(parent, style="Card.TFrame", padding=(P(14), P(12)))
+        card.grid(row=0, column=col, sticky="nsew", padx=(0, P(5)) if col == 0 else (P(5), 0))
+        card.columnconfigure(1, weight=1)
+
+        d = P(14)
+        lamp = tk.Canvas(card, width=d, height=d, bg="#111827", highlightthickness=0, bd=0)
+        lamp.grid(row=0, column=0, sticky="w", padx=(0, P(8)))
+        dot = lamp.create_oval(1, 1, d - 1, d - 1, fill="#475569", outline="")
+        ttk.Label(card, text=title, style="StatusTitle.TLabel").grid(row=0, column=1, sticky="w")
+        state = ttk.Label(card, text="已停止", style="StatusOff.TLabel")
+        state.grid(row=0, column=2, sticky="e")
+
+        detail = ttk.Label(card, text="", style="Detail.TLabel", width=1)
+        detail.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(P(6), 0))
+        detail2 = ttk.Label(card, text="", style="Detail.TLabel", width=1)
+        detail2.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(P(2), P(8)))
+
+        meter = ttk.Frame(card, style="Card.TFrame")
+        meter.grid(row=3, column=0, columnspan=3, sticky="ew")
+        ttk.Label(meter, text=meter_label, style="Detail.TLabel").pack(side="left", padx=(0, P(8)))
+        pb = ttk.Progressbar(meter, orient="horizontal", mode="determinate", maximum=100, style=pb_style)
+        pb.pack(side="left", fill="x", expand=True)
+        return {"lamp": lamp, "dot": dot, "state": state, "detail": detail, "detail2": detail2, "pb": pb}
+
+    def _make_scrollable(self, host: ttk.Frame) -> ttk.Frame:
+        """Wrap a tab in a vertically scrollable canvas so Settings never gets clipped on small windows."""
+        P = self._px
+        canvas = tk.Canvas(host, bg="#0b1120", highlightthickness=0, bd=0)
+        vsb = ttk.Scrollbar(host, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        inner = ttk.Frame(canvas, padding=(P(4), P(12), P(10), P(8)))
+        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+
+        def _on_wheel(event: tk.Event) -> None:
+            try:
+                if self.notebook.index("current") != 1:
+                    return
+                if str(event.widget.winfo_toplevel()) != str(self.root):
+                    return  # combobox dropdowns, Voice Studio, etc. keep their own scrolling
+            except (tk.TclError, AttributeError):
+                return
+            if inner.winfo_reqheight() <= canvas.winfo_height():
+                return
+            canvas.yview_scroll(int(-event.delta / 120), "units")
+
+        self.root.bind_all("<MouseWheel>", _on_wheel, add="+")
+        return inner
+
+    def _build_settings_tab(self, parent: ttk.Frame) -> None:
+        P = self._px
+        gap = P(10)
+
+        bar = ttk.Frame(parent, style="Card.TFrame", padding=(P(12), P(10)))
+        bar.pack(fill="x", pady=(0, gap))
+        ttk.Button(bar, text="保存配置", style="Accent.TButton", command=self._save_from_ui).pack(side="left")
+        self.btn_refresh = ttk.Button(bar, text="刷新音频设备", command=lambda: self._refresh_devices(force_reinit=True))
+        self.btn_refresh.pack(side="left", padx=(P(8), 0))
+        ttk.Button(bar, text="一键测试 Gemini Live", command=self._run_api_self_test).pack(side="left", padx=(P(8), 0))
+        ttk.Label(bar, text="关闭程序时自动保存", style="Muted.TLabel").pack(side="right")
+
+        # Credentials & model
+        api_card = ttk.Labelframe(parent, text="Gemini 凭据与模型", padding=P(12))
+        api_card.pack(fill="x", pady=(0, gap))
         api_card.columnconfigure(1, weight=1)
-
-        ttk.Label(api_card, text="Gemini Key:", style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=2)
+        ttk.Label(api_card, text="Gemini Key", style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=(0, P(10)), pady=P(3))
         self.entry_key = ttk.Entry(api_card, textvariable=self.var_gemini_key, show="*")
-        self.entry_key.grid(row=0, column=1, columnspan=2, sticky="ew", pady=2)
-        ttk.Checkbutton(api_card, text="显示", variable=self.var_show_key, command=self._toggle_key_visibility).grid(row=0, column=3, padx=(8, 0))
-
-        ttk.Label(api_card, text="Live 模型:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=(5, 0))
+        self.entry_key.grid(row=0, column=1, columnspan=2, sticky="ew", pady=P(3))
+        ttk.Checkbutton(api_card, text="显示", variable=self.var_show_key, command=self._toggle_key_visibility).grid(row=0, column=3, padx=(P(10), 0))
+        ttk.Label(api_card, text="Live 模型", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=(0, P(10)), pady=P(3))
         ttk.Combobox(
             api_card,
             textvariable=self.var_gemini_model,
             values=[x[0] for x in GEMINI_MODELS],
             state="readonly",
-            width=46,
-        ).grid(row=1, column=1, sticky="w", pady=(5, 0))
+            width=44,
+        ).grid(row=1, column=1, sticky="w", pady=P(3))
         self.chk_neural_vad = ttk.Checkbutton(
             api_card,
-            text="AI 人声过滤 (Silero · 抗枪声/脚步/键盘)",
+            text="AI 人声过滤（抗枪声/脚步/键盘）",
             variable=self.var_neural_vad,
             command=self._on_neural_vad_toggled,
         )
-        self.chk_neural_vad.grid(row=1, column=2, columnspan=2, sticky="e", pady=(5, 0))
+        self.chk_neural_vad.grid(row=1, column=2, columnspan=2, sticky="e", pady=P(3))
         if not self._neural_vad_ready:
             self.chk_neural_vad.configure(state="disabled")
 
-        # Audio grid: Listen (left) + Speak (right)
-        grid = ttk.Frame(self.root)
-        grid.pack(fill="x", padx=14, pady=4)
-        grid.columnconfigure(0, weight=1)
-        grid.columnconfigure(1, weight=1)
+        grid = ttk.Frame(parent)
+        grid.pack(fill="x", pady=(0, gap))
+        grid.columnconfigure(0, weight=1, uniform="cards")
+        grid.columnconfigure(1, weight=1, uniform="cards")
 
-        listen_card = ttk.Labelframe(grid, text="2. 听队友 (长连接实时捕获 → 中文语音 + 字幕)", padding=10)
-        listen_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        # Listen settings
+        listen_card = ttk.Labelframe(grid, text="听队友", padding=P(12))
+        listen_card.grid(row=0, column=0, sticky="nsew", padx=(0, P(5)))
         listen_card.columnconfigure(1, weight=1)
+        rp = {"pady": P(3)}
 
-        ttk.Label(listen_card, text="回环设备:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=2)
+        ttk.Label(listen_card, text="回环设备", style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=(0, P(10)), **rp)
         self.cb_loopback = ttk.Combobox(listen_card, textvariable=self.var_loopback, state="readonly")
-        self.cb_loopback.grid(row=0, column=1, sticky="ew", pady=2)
+        self.cb_loopback.grid(row=0, column=1, sticky="ew", **rp)
         self.cb_loopback.bind("<<ComboboxSelected>>", lambda _e: self._apply_listen_audio_output())
 
-        ttk.Label(listen_card, text="输出中文:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=2)
+        ttk.Label(listen_card, text="译成", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=(0, P(10)), **rp)
         tgt_row = ttk.Frame(listen_card, style="Card.TFrame")
-        tgt_row.grid(row=1, column=1, sticky="ew", pady=2)
+        tgt_row.grid(row=1, column=1, sticky="ew", **rp)
         ttk.Combobox(tgt_row, textvariable=self.var_listen_tgt, values=[x[0] for x in TARGET_LANGUAGES], state="readonly", width=16).pack(side="left")
-        ttk.Label(tgt_row, text="  (70+语自动检测)", style="Auto.TLabel").pack(side="left")
+        ttk.Label(tgt_row, text="70+ 语言自动识别", style="Muted.TLabel").pack(side="left", padx=(P(10), 0))
 
-        ttk.Label(listen_card, text="语音播报:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=2)
+        ttk.Label(listen_card, text="语音播报", style="Card.TLabel").grid(row=2, column=0, sticky="w", padx=(0, P(10)), **rp)
         spk_row = ttk.Frame(listen_card, style="Card.TFrame")
-        spk_row.grid(row=2, column=1, sticky="ew", pady=2)
-        ttk.Checkbutton(
-            spk_row,
-            text="耳机播报中文语音",
-            variable=self.var_listen_speak,
-            command=self._apply_listen_audio_output,
-        ).pack(side="left")
+        spk_row.grid(row=2, column=1, sticky="ew", **rp)
+        ttk.Checkbutton(spk_row, text="耳机播报中文语音", variable=self.var_listen_speak, command=self._apply_listen_audio_output).pack(side="left")
         self.lbl_isolation = ttk.Label(spk_row, text="", style="Good.TLabel")
         self.lbl_isolation.pack(side="right")
 
-        ttk.Label(listen_card, text="播报设备:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=2)
+        ttk.Label(listen_card, text="播报设备", style="Card.TLabel").grid(row=3, column=0, sticky="w", padx=(0, P(10)), **rp)
         self.cb_listen_out = ttk.Combobox(listen_card, textvariable=self.var_listen_out, state="readonly")
-        self.cb_listen_out.grid(row=3, column=1, sticky="ew", pady=2)
+        self.cb_listen_out.grid(row=3, column=1, sticky="ew", **rp)
         self.cb_listen_out.bind("<<ComboboxSelected>>", lambda _e: self._apply_listen_audio_output())
 
-        ttk.Label(listen_card, text="播报音量:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=2)
+        ttk.Label(listen_card, text="播报音量", style="Card.TLabel").grid(row=4, column=0, sticky="w", padx=(0, P(10)), **rp)
         vol_row = ttk.Frame(listen_card, style="Card.TFrame")
-        vol_row.grid(row=4, column=1, sticky="ew", pady=2)
-        tk.Scale(
-            vol_row,
-            from_=0.1,
-            to=1.5,
-            resolution=0.05,
-            orient="horizontal",
-            variable=self.var_listen_vol,
-            bg="#111827",
-            fg="#e5e7eb",
-            troughcolor="#1e293b",
-            highlightthickness=0,
-            length=140,
+        vol_row.grid(row=4, column=1, sticky="ew", **rp)
+        self._make_scale(
+            vol_row, from_=0.1, to=1.5, resolution=0.05, variable=self.var_listen_vol,
             command=lambda _v: self._apply_listen_audio_output(),
         ).pack(side="left", fill="x", expand=True)
-        ttk.Label(vol_row, text="静音(ms):", style="Card.TLabel").pack(side="left", padx=(6, 2))
+        ttk.Label(vol_row, text="断句(ms)", style="Card.TLabel").pack(side="left", padx=(P(10), P(4)))
         ttk.Spinbox(vol_row, from_=250, to=2000, increment=50, textvariable=self.var_silence_ms, width=5, command=self._apply_vad_live).pack(side="left")
 
-        self.lbl_listen_vad = ttk.Label(listen_card, text="人声概率:", style="Card.TLabel")
-        self.lbl_listen_vad.grid(row=5, column=0, sticky="w", pady=2)
+        self.lbl_listen_vad = ttk.Label(listen_card, text="人声概率", style="Card.TLabel")
+        self.lbl_listen_vad.grid(row=5, column=0, sticky="w", padx=(0, P(10)), **rp)
         vad_row = ttk.Frame(listen_card, style="Card.TFrame")
-        vad_row.grid(row=5, column=1, sticky="ew", pady=2)
-        self.scale_listen_vad = tk.Scale(
-            vad_row,
-            from_=0.20,
-            to=0.85,
-            resolution=0.02,
-            orient="horizontal",
-            variable=self.var_listen_prob,
-            bg="#111827",
-            fg="#e5e7eb",
-            troughcolor="#1e293b",
-            highlightthickness=0,
-            length=140,
+        vad_row.grid(row=5, column=1, sticky="ew", **rp)
+        self.scale_listen_vad = self._make_scale(
+            vad_row, from_=0.20, to=0.85, resolution=0.02, variable=self.var_listen_prob,
             command=lambda _v: self._apply_vad_live(),
         )
         self.scale_listen_vad.pack(side="left", fill="x", expand=True)
-        self.pb_listen = ttk.Progressbar(vad_row, orient="horizontal", mode="determinate", maximum=100, length=100)
-        self.pb_listen.pack(side="right", padx=(8, 0))
+        self.pb_listen_cfg = ttk.Progressbar(vad_row, orient="horizontal", mode="determinate", maximum=100, length=P(90), style="Listen.Horizontal.TProgressbar")
+        self.pb_listen_cfg.pack(side="right", padx=(P(10), 0))
 
-        # Speak & Hotkey card
-        speak_card = ttk.Labelframe(grid, text="3. 回队友与全局热键控制 (T / Y / MOUSE4 / MOUSE5)", padding=10)
-        speak_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        # Speak & hotkey settings
+        speak_card = ttk.Labelframe(grid, text="回队友与热键", padding=P(12))
+        speak_card.grid(row=0, column=1, sticky="nsew", padx=(P(5), 0))
         speak_card.columnconfigure(1, weight=1)
 
-        ttk.Label(speak_card, text="真实麦克风:", style="Card.TLabel").grid(row=0, column=0, sticky="w", pady=2)
+        ttk.Label(speak_card, text="真实麦克风", style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=(0, P(10)), **rp)
         self.cb_mic = ttk.Combobox(speak_card, textvariable=self.var_mic, state="readonly")
-        self.cb_mic.grid(row=0, column=1, sticky="ew", pady=2)
+        self.cb_mic.grid(row=0, column=1, sticky="ew", **rp)
         self.cb_mic.bind("<<ComboboxSelected>>", lambda _e: self._apply_speak_controls_live(restart_if_active=False))
 
-        ttk.Label(speak_card, text="送入虚拟线:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=2)
+        ttk.Label(speak_card, text="送入虚拟线", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=(0, P(10)), **rp)
         self.cb_output = ttk.Combobox(speak_card, textvariable=self.var_output, state="readonly")
-        self.cb_output.grid(row=1, column=1, sticky="ew", pady=2)
+        self.cb_output.grid(row=1, column=1, sticky="ew", **rp)
         self.cb_output.bind("<<ComboboxSelected>>", lambda _e: self._apply_speak_controls_live(restart_if_active=False))
 
-        ttk.Label(speak_card, text="控制方式:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=2)
-        mode_row = ttk.Frame(speak_card, style="Card.TFrame")
-        mode_row.grid(row=2, column=1, sticky="ew", pady=2)
+        ttk.Label(speak_card, text="控制方式", style="Card.TLabel").grid(row=2, column=0, sticky="w", padx=(0, P(10)), **rp)
         self.cb_speak_mode = ttk.Combobox(
-            mode_row,
+            speak_card,
             textvariable=self.var_speak_mode,
             values=[x[0] for x in SPEAK_MODES],
             state="readonly",
-            width=26,
         )
-        self.cb_speak_mode.pack(side="left", fill="x", expand=True)
+        self.cb_speak_mode.grid(row=2, column=1, sticky="ew", **rp)
         self.cb_speak_mode.bind("<<ComboboxSelected>>", lambda _e: self._apply_speak_controls_live(restart_if_active=True))
 
-        ttk.Label(speak_card, text="热键/范围:", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=2)
+        ttk.Label(speak_card, text="热键 / 范围", style="Card.TLabel").grid(row=3, column=0, sticky="w", padx=(0, P(10)), **rp)
         hk_row = ttk.Frame(speak_card, style="Card.TFrame")
-        hk_row.grid(row=3, column=1, sticky="ew", pady=2)
-        self.cb_ptt_key = ttk.Combobox(hk_row, textvariable=self.var_ptt_key, values=PTT_KEYS, state="readonly", width=9)
+        hk_row.grid(row=3, column=1, sticky="ew", **rp)
+        self.cb_ptt_key = ttk.Combobox(hk_row, textvariable=self.var_ptt_key, values=PTT_KEYS, state="readonly", width=8)
         self.cb_ptt_key.pack(side="left")
         self.cb_ptt_key.bind("<<ComboboxSelected>>", lambda _e: self._apply_speak_controls_live(restart_if_active=False))
         self.cb_scope = ttk.Combobox(
@@ -557,103 +686,124 @@ class GameLingoApp:
             textvariable=self.var_hotkey_scope,
             values=[x[0] for x in HOTKEY_SCOPES],
             state="readonly",
-            width=21,
+            width=18,
         )
-        self.cb_scope.pack(side="left", padx=(6, 0), fill="x", expand=True)
+        self.cb_scope.pack(side="left", padx=(P(6), 0), fill="x", expand=True)
         self.cb_scope.bind("<<ComboboxSelected>>", lambda _e: self._apply_speak_controls_live(restart_if_active=False))
         self.btn_detect_key = ttk.Button(hk_row, text="测键", width=5, command=self._start_key_detect)
-        self.btn_detect_key.pack(side="right", padx=(6, 0))
+        self.btn_detect_key.pack(side="right", padx=(P(6), 0))
 
-        ttk.Label(speak_card, text="目标/音色:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=2)
+        ttk.Label(speak_card, text="译成 / 音色", style="Card.TLabel").grid(row=4, column=0, sticky="w", padx=(0, P(10)), **rp)
         out_row = ttk.Frame(speak_card, style="Card.TFrame")
-        out_row.grid(row=4, column=1, sticky="ew", pady=2)
-        ttk.Combobox(out_row, textvariable=self.var_speak_tgt, values=[x[0] for x in TARGET_LANGUAGES], state="readonly", width=12).pack(side="left")
+        out_row.grid(row=4, column=1, sticky="ew", **rp)
+        ttk.Combobox(out_row, textvariable=self.var_speak_tgt, values=[x[0] for x in TARGET_LANGUAGES], state="readonly", width=10).pack(side="left")
         self.cb_voice = ttk.Combobox(
             out_row,
             textvariable=self.var_voice,
             values=[x[0] for x in self._voice_options],
             state="readonly",
-            width=22,
+            width=18,
         )
-        self.cb_voice.pack(side="left", padx=(6, 0), fill="x", expand=True)
+        self.cb_voice.pack(side="left", padx=(P(6), 0), fill="x", expand=True)
         self.cb_voice.bind("<<ComboboxSelected>>", lambda _e: self._apply_speak_controls_live(restart_if_active=True))
-        ttk.Button(out_row, text="音色工坊", style="Accent.TButton", command=self._open_voice_studio).pack(side="right", padx=(6, 0))
+        ttk.Button(out_row, text="音色工坊", style="Accent.TButton", command=self._open_voice_studio).pack(side="right", padx=(P(6), 0))
 
-        self.lbl_mic_vad = ttk.Label(speak_card, text="麦人声率:", style="Card.TLabel")
-        self.lbl_mic_vad.grid(row=5, column=0, sticky="w", pady=2)
+        self.lbl_mic_vad = ttk.Label(speak_card, text="麦人声率", style="Card.TLabel")
+        self.lbl_mic_vad.grid(row=5, column=0, sticky="w", padx=(0, P(10)), **rp)
         mvad_row = ttk.Frame(speak_card, style="Card.TFrame")
-        mvad_row.grid(row=5, column=1, sticky="ew", pady=2)
-        self.scale_mic_vad = tk.Scale(
-            mvad_row,
-            from_=0.20,
-            to=0.85,
-            resolution=0.02,
-            orient="horizontal",
-            variable=self.var_mic_prob,
-            bg="#111827",
-            fg="#e5e7eb",
-            troughcolor="#1e293b",
-            highlightthickness=0,
-            length=140,
+        mvad_row.grid(row=5, column=1, sticky="ew", **rp)
+        self.scale_mic_vad = self._make_scale(
+            mvad_row, from_=0.20, to=0.85, resolution=0.02, variable=self.var_mic_prob,
             command=lambda _v: self._apply_vad_live(),
         )
         self.scale_mic_vad.pack(side="left", fill="x", expand=True)
-        self.pb_mic = ttk.Progressbar(mvad_row, orient="horizontal", mode="determinate", maximum=100, length=100)
-        self.pb_mic.pack(side="right", padx=(8, 0))
+        self.pb_mic_cfg = ttk.Progressbar(mvad_row, orient="horizontal", mode="determinate", maximum=100, length=P(90), style="Mic.Horizontal.TProgressbar")
+        self.pb_mic_cfg.pack(side="right", padx=(P(10), 0))
 
         opts_row = ttk.Frame(speak_card, style="Card.TFrame")
-        opts_row.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(3, 0))
-        self.lbl_voice_engine = ttk.Label(opts_row, text="", style="Auto.TLabel")
-        self.lbl_voice_engine.pack(side="left")
-        ttk.Checkbutton(
-            opts_row,
-            text="提示音",
-            variable=self.var_hotkey_beep,
-            command=lambda: self._apply_speak_controls_live(restart_if_active=False),
-        ).pack(side="right", padx=(6, 0))
+        opts_row.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(P(6), 0))
         ttk.Checkbutton(
             opts_row,
             text="播报时暂避麦",
             variable=self.var_duck_mic,
             command=lambda: self._apply_speak_controls_live(restart_if_active=False),
-        ).pack(side="right", padx=(6, 0))
+        ).pack(side="left")
+        ttk.Checkbutton(
+            opts_row,
+            text="热键提示音",
+            variable=self.var_hotkey_beep,
+            command=lambda: self._apply_speak_controls_live(restart_if_active=False),
+        ).pack(side="left", padx=(P(14), 0))
 
+        self.lbl_voice_engine = ttk.Label(speak_card, text="", style="Auto.TLabel")
+        self.lbl_voice_engine.grid(row=7, column=0, columnspan=2, sticky="w", pady=(P(6), 0))
         self.lbl_speak_route = ttk.Label(speak_card, text="", style="Muted.TLabel")
-        self.lbl_speak_route.grid(row=7, column=0, columnspan=2, sticky="w", pady=(3, 0))
+        self.lbl_speak_route.grid(row=8, column=0, columnspan=2, sticky="w", pady=(P(2), 0))
 
-        # Card 4: Overlay & quick test bar
-        ov_card = ttk.Labelframe(self.root, text="4. 字幕浮窗与语音测试", padding=9)
-        ov_card.pack(fill="x", **pad)
+        # Overlay & voice tests
+        ov_card = ttk.Labelframe(parent, text="字幕浮窗与语音测试", padding=P(12))
+        ov_card.pack(fill="x", pady=(0, gap))
         row_ov = ttk.Frame(ov_card, style="Card.TFrame")
         row_ov.pack(fill="x")
-        ttk.Checkbutton(row_ov, text="显示字幕浮窗", variable=self.var_overlay_on, command=self._apply_overlay_settings).pack(side="left", padx=(0, 10))
-        ttk.Checkbutton(row_ov, text="鼠标穿透锁定", variable=self.var_overlay_lock, command=self._apply_overlay_settings).pack(side="left", padx=(0, 10))
-        ttk.Checkbutton(row_ov, text="显示原文", variable=self.var_overlay_orig, command=self._apply_overlay_settings).pack(side="left", padx=(0, 10))
-        ttk.Label(row_ov, text="字号:", style="Card.TLabel").pack(side="left")
-        ttk.Spinbox(row_ov, from_=11, to=28, textvariable=self.var_overlay_font, width=4, command=self._apply_overlay_settings).pack(side="left", padx=(4, 12))
+        ttk.Checkbutton(row_ov, text="显示字幕浮窗", variable=self.var_overlay_on, command=self._apply_overlay_settings).pack(side="left", padx=(0, P(14)))
+        ttk.Checkbutton(row_ov, text="鼠标穿透锁定", variable=self.var_overlay_lock, command=self._apply_overlay_settings).pack(side="left", padx=(0, P(14)))
+        ttk.Checkbutton(row_ov, text="显示原文", variable=self.var_overlay_orig, command=self._apply_overlay_settings).pack(side="left", padx=(0, P(14)))
+        ttk.Label(row_ov, text="字号", style="Card.TLabel").pack(side="left")
+        ttk.Spinbox(row_ov, from_=11, to=28, textvariable=self.var_overlay_font, width=4, command=self._apply_overlay_settings).pack(side="left", padx=(P(6), P(12)))
         ttk.Button(row_ov, text="清空字幕", command=lambda: self.overlay.clear()).pack(side="right")
 
         row_test = ttk.Frame(ov_card, style="Card.TFrame")
-        row_test.pack(fill="x", pady=(7, 0))
-        ttk.Label(row_test, text="测试播报:", style="Card.TLabel").pack(side="left", padx=(0, 6))
-        ttk.Entry(row_test, textvariable=self.var_test_text).pack(side="left", fill="x", expand=True, padx=(0, 8))
-        ttk.Button(row_test, text="测回队友(虚拟麦)", command=self._run_tts_test).pack(side="right")
-        ttk.Button(row_test, text="测耳机中文播报", command=self._run_listen_voice_test).pack(side="right", padx=(0, 6))
+        row_test.pack(fill="x", pady=(P(10), 0))
+        ttk.Label(row_test, text="测试文本", style="Card.TLabel").pack(side="left", padx=(0, P(8)))
+        ttk.Entry(row_test, textvariable=self.var_test_text).pack(side="left", fill="x", expand=True, padx=(0, P(8)))
+        ttk.Button(row_test, text="测回队友（虚拟麦）", command=self._run_tts_test).pack(side="right")
+        ttk.Button(row_test, text="测耳机中文播报", command=self._run_listen_voice_test).pack(side="right", padx=(0, P(8)))
 
-        # Conversation log
-        log_card = ttk.Labelframe(self.root, text="实时日志与对话记录", padding=8)
-        log_card.pack(fill="both", expand=True, padx=14, pady=(4, 12))
-        self.txt_log = scrolledtext.ScrolledText(
-            log_card,
-            bg="#0f172a",
-            fg="#e2e8f0",
-            insertbackground="#f8fafc",
-            font=("Consolas", 9),
-            wrap="word",
-            relief="flat",
+    def _refresh_status_cards(self) -> None:
+        """Update the two Home-tab status cards (lamp colour, state text, device summary)."""
+        if not hasattr(self, "_listen_status"):
+            return
+        grey, green, amber = "#475569", "#4ade80", "#fbbf24"
+
+        ls = self._listen_status
+        if self._listening:
+            ls["lamp"].itemconfigure(ls["dot"], fill=green)
+            ls["state"].configure(text="运行中", style="StatusOn.TLabel")
+        else:
+            ls["lamp"].itemconfigure(ls["dot"], fill=grey)
+            ls["state"].configure(text="已停止", style="StatusOff.TLabel")
+        out_desc = f"耳机播报 {short_device_name(self.var_listen_out.get())}" if self.var_listen_speak.get() else "仅字幕"
+        ls["detail"].configure(text=f"捕获  {short_device_name(self.var_loopback.get())}")
+        ls["detail2"].configure(text=f"输出  {out_desc} · 译成 {_label_to_code(TARGET_LANGUAGES, self.var_listen_tgt.get(), 'zh-CN')}")
+
+        ss = self._speak_status
+        key = self.cfg.ptt_key
+        mode = self.cfg.ptt_mode
+        armed = self._speaking_armed or self._speaking_active
+        if not armed:
+            fill, text, style = grey, "已停止", "StatusOff.TLabel"
+        elif mode == "open_mic":
+            fill, text, style = green, "自由麦开启", "StatusOn.TLabel"
+        elif mode == "toggle":
+            if self._speaking_active:
+                fill, text, style = green, f"开麦中 · 按 {key} 静音", "StatusOn.TLabel"
+            else:
+                fill, text, style = amber, f"已静音 · 按 {key} 开麦", "StatusHot.TLabel"
+        else:
+            if self._speaking_active:
+                fill, text, style = green, "说话中", "StatusOn.TLabel"
+            else:
+                fill, text, style = amber, f"待命 · 按住 {key} 说话", "StatusHot.TLabel"
+        ss["lamp"].itemconfigure(ss["dot"], fill=fill)
+        ss["state"].configure(text=text, style=style)
+        voice_code = _label_to_code(self._voice_options, self.var_voice.get(), self.cfg.gemini_voice_name)
+        voice_short = voice_code if not is_custom_voice_id(voice_code) else "定制声线"
+        ss["detail"].configure(
+            text=f"{short_device_name(self.var_mic.get())}  →  {short_device_name(self.var_output.get())}"
         )
-        self.txt_log.pack(fill="both", expand=True)
-        self.txt_log.configure(state="disabled")
+        ss["detail2"].configure(
+            text=f"{self._resolve_model_from_cfg()} · 音色 {voice_short} · 热键 {key}"
+        )
 
     def _toggle_key_visibility(self) -> None:
         self.entry_key.configure(show="" if self.var_show_key.get() else "*")
@@ -825,20 +975,20 @@ class GameLingoApp:
     def _sync_vad_scales(self) -> None:
         neural_on = bool(self.var_neural_vad.get() and self._neural_vad_ready)
         if neural_on:
-            self.lbl_listen_vad.configure(text="人声概率:")
+            self.lbl_listen_vad.configure(text="人声概率")
             self.scale_listen_vad.configure(
                 from_=0.20, to=0.85, resolution=0.02, variable=self.var_listen_prob
             )
-            self.lbl_mic_vad.configure(text="麦人声率:")
+            self.lbl_mic_vad.configure(text="麦人声率")
             self.scale_mic_vad.configure(
                 from_=0.20, to=0.85, resolution=0.02, variable=self.var_mic_prob
             )
         else:
-            self.lbl_listen_vad.configure(text="音量阈值:")
+            self.lbl_listen_vad.configure(text="音量阈值")
             self.scale_listen_vad.configure(
                 from_=0.005, to=0.08, resolution=0.002, variable=self.var_vad
             )
-            self.lbl_mic_vad.configure(text="麦音量:")
+            self.lbl_mic_vad.configure(text="麦音量")
             self.scale_mic_vad.configure(
                 from_=0.005, to=0.08, resolution=0.002, variable=self.var_mic_vad
             )
@@ -1256,7 +1406,7 @@ class GameLingoApp:
     def _update_status_badge(self) -> None:
         any_on = self._listening or self._speaking_armed or self._speaking_active
         if any_on:
-            self.btn_master.configure(text="■ 停止游戏同传", style="Danger.TButton")
+            self.btn_master.configure(text="■ 停止游戏同传", style="HeroStop.TButton")
         else:
             self.btn_master.configure(text="▶ 一键开启游戏同传", style="Primary.TButton")
 
@@ -1285,6 +1435,7 @@ class GameLingoApp:
         color = "#fbbf24" if (self.cfg.ptt_mode == "hold" and self._speaking_active) else ("#4ade80" if parts else "#94a3b8")
         self.lbl_state.configure(text=text)
         self.overlay.set_status(f"GameLingo · {text}", color)
+        self._refresh_status_cards()
 
     def _on_live_listen_turn_complete(self, orig: str, trans: str, detected_lang: str) -> None:
         if self._shutting_down or not trans:
@@ -1388,10 +1539,13 @@ class GameLingoApp:
 
     def _log(self, msg: str) -> None:
         ts = datetime.datetime.now().strftime("%H:%M:%S")
+        line = f"[{ts}] {msg}"
         self.txt_log.configure(state="normal")
-        self.txt_log.insert("end", f"[{ts}] {msg}\n")
+        self.txt_log.insert("end", line + "\n")
         self.txt_log.see("end")
         self.txt_log.configure(state="disabled")
+        if hasattr(self, "lbl_last_log"):
+            self.lbl_last_log.configure(text=line)
 
     def _poll_ui_queue(self) -> None:
         if self._shutting_down:
@@ -1412,9 +1566,11 @@ class GameLingoApp:
                 elif kind == "listen_level":
                     val = min(100, int(float(payload) * 100))  # type: ignore[arg-type]
                     self.pb_listen["value"] = val
+                    self.pb_listen_cfg["value"] = val
                 elif kind == "mic_level":
                     val = min(100, int(float(payload) * 100))  # type: ignore[arg-type]
                     self.pb_mic["value"] = val
+                    self.pb_mic_cfg["value"] = val
                 elif kind == "hotkey_activate":
                     self._handle_hotkey_activate()
                 elif kind == "hotkey_deactivate":
@@ -1454,5 +1610,6 @@ class GameLingoApp:
 
 
 def launch() -> None:
+    enable_windows_dpi_awareness()
     app = GameLingoApp()
     app.run()
