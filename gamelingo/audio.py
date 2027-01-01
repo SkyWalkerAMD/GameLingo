@@ -125,13 +125,29 @@ def pcm16_rms(pcm16_bytes: bytes) -> float:
     return float(np.sqrt(np.mean(f * f)))
 
 
+def _lowpass_antialias(mono: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
+    """Apply a lightweight windowed-sinc low-pass FIR filter before downsampling."""
+    if src_rate <= dst_rate or mono.size < 16:
+        return mono
+    # Cutoff at 0.42 * dst_rate (e.g. 6.72 kHz for 16 kHz target) to suppress Nyquist aliasing
+    fc = 0.42 * (dst_rate / float(src_rate))
+    num_taps = 15
+    half = num_taps // 2
+    n = np.arange(-half, half + 1, dtype=np.float32)
+    h = np.sinc(2.0 * fc * n) * np.hamming(num_taps).astype(np.float32)
+    h_sum = float(np.sum(h))
+    if h_sum != 0.0:
+        h /= h_sum
+    return np.convolve(mono, h, mode="same").astype(np.float32)
+
+
 def downmix_and_resample_pcm16(
     raw_bytes: bytes,
     src_rate: int,
     src_channels: int,
     dst_rate: int = 16000,
 ) -> bytes:
-    """Convert interleaved multi-channel PCM16 bytes to mono PCM16 at dst_rate."""
+    """Convert interleaved multi-channel PCM16 bytes to anti-aliased mono PCM16 at dst_rate."""
     if not raw_bytes:
         return b""
     samples = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32)
@@ -141,6 +157,8 @@ def downmix_and_resample_pcm16(
         return b""
     mono = samples[:usable].reshape(-1, ch).mean(axis=1)
     if src_rate != dst_rate and mono.size > 1:
+        if src_rate > dst_rate:
+            mono = _lowpass_antialias(mono, src_rate, dst_rate)
         dst_len = max(1, int(round(mono.size * dst_rate / float(src_rate))))
         x_old = np.linspace(0.0, 1.0, num=mono.size, endpoint=False)
         x_new = np.linspace(0.0, 1.0, num=dst_len, endpoint=False)

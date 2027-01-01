@@ -2,6 +2,13 @@
 
 所有日期均按 **Asia/Tokyo (UTC+9 / JST)** 记录。
 
+## [0.9.3] - 2027-01-01
+
+### Fixed
+- **修复回队友说中文时偶发被误识别为法语/泰语/韩语的问题**：
+  - 在 `build_outgoing_setup()`（同时覆盖 `gemini-4-live-translate` 与 `gemini-live-1`）中显式锁定说话人源语种为中文普通话（Mandarin Chinese `zh-CN`）并限定战术射击游戏开黑语境，防止短句（「喂喂喂」、「能听见吗」、「玩猎杀对决」）被 70 语盲猜歪成其他语种。
+  - 在 `gamelingo/audio.py` 的 `downmix_and_resample_pcm16()` 中加入 15 阶汉明窗 Sinc 抗混叠低通 FIR 滤波（截止 `0.42 × dst_rate`），彻底消除 48 kHz 耳机麦克风降至 16 kHz 时的高频齿音混叠失真。
+
 ## [0.9.2] - 2027-01-01
 
 ### Fixed

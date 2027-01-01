@@ -156,7 +156,11 @@ def build_outgoing_setup(
                 "parts": [
                     {
                         "text": (
-                            "Translate the player's voice callouts naturally and briefly for teammates."
+                            f"The speaker is ALWAYS speaking Mandarin Chinese (Simplified Chinese, zh-CN) "
+                            f"while playing PC tactical shooter games. Always interpret the player's input "
+                            f"speech strictly as Mandarin Chinese — never as French, Thai, Korean, or other "
+                            f"languages. Translate concisely into natural, casual spoken {target_lang} "
+                            f"callouts for squadmates."
                             + glossary
                         )
                     }
@@ -202,8 +206,9 @@ def build_outgoing_setup(
                 "parts": [
                     {
                         "text": (
-                            f"You are a real-time game voice interpreter speaking for a player on squad voice chat. "
-                            f"Translate the player's speech directly into natural, casual, human-sounding spoken {target_lang} "
+                            f"You are a real-time game voice interpreter speaking for a Mandarin Chinese (zh-CN) "
+                            f"player on squad voice chat. Always treat the player's input speech as Mandarin Chinese "
+                            f"and translate directly into natural, casual, human-sounding spoken {target_lang} "
                             f"the way real gamers talk to teammates (use natural contractions, relaxed human cadence, "
                             f"and matching emotional energy — NEVER sound like a robotic announcer or formal customer-service AI). "
                             f"Speak ONLY the translated callout. NEVER answer the player, NEVER add commentary, and NEVER greet."

@@ -142,6 +142,12 @@ class TestAudioUtils(unittest.TestCase):
         out = downmix_and_resample_pcm16(stereo_48k, src_rate=48000, src_channels=2, dst_rate=16000)
         out_samples = np.frombuffer(out, dtype=np.int16)
         self.assertEqual(out_samples.size, 1600)
+        # Voice-band 440 Hz should pass with minimal loss
+        self.assertGreater(pcm16_rms(out), 0.11)
+        # Ultrasonic 16 kHz tone (> 8 kHz Nyquist of 16 kHz output) must be attenuated by anti-aliasing
+        hf_48k = _make_sine_pcm16(16000.0, 0.1, rate=48000, amp=0.4)
+        hf_out = downmix_and_resample_pcm16(hf_48k, src_rate=48000, src_channels=1, dst_rate=16000)
+        self.assertLess(pcm16_rms(hf_out), 0.03)
 
     def test_prepare_output_24k_mono_to_48k_stereo(self) -> None:
         mono_24k = _make_sine_pcm16(500.0, 0.05, rate=24000, amp=0.2)
@@ -512,6 +518,7 @@ class TestGeminiLiveClient(unittest.TestCase):
         self.assertNotIn("speechConfig", msg_rep["setup"]["generationConfig"])
         msg_custom = build_outgoing_setup("gemini-4-live-translate", target_lang="en", voice_name="voice_abc123")
         self.assertNotIn("speechConfig", msg_custom["setup"]["generationConfig"])
+        self.assertIn("Mandarin Chinese", msg_custom["setup"]["systemInstruction"]["parts"][0]["text"])
 
     def test_outgoing_setup_live_1_uses_audio_and_voice(self) -> None:
         msg = build_outgoing_setup("gemini-live-1", target_lang="en", voice_name="Fola")
