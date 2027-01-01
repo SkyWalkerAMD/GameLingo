@@ -300,7 +300,7 @@ def parse_server_content(
                 if raw:
                     audio_bytes.extend(raw)
 
-    done = bool(sc.get("turnComplete") or sc.get("generationComplete"))
+    done = bool(sc.get("turnComplete"))
     return in_text, out_text, bytes(audio_bytes), detected_lang, done
 
 

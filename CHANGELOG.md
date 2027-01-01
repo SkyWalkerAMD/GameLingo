@@ -2,6 +2,13 @@
 
 所有日期均按 **Asia/Tokyo (UTC+9 / JST)** 记录。
 
+## [0.9.4] - 2027-01-01
+
+### Added
+- **麦克风语音前端增强（`VoicePreProcessor`：高通去底噪 + 语音软 AGC 自动增益 + 软限幅）**：
+  - 在 `StreamingMicListener` 与 `LivePttMicStreamer` 上新增无爆音跨帧直流/低频底噪滤除（O(N) 移动平均高通滤波，消除风扇嗡嗡声与喷麦低频）及语音感知软 AGC（安静底噪不放大、偏轻无线耳机麦人声平滑提升至约 `-17 dBFS` 清晰响度，叠加 `tanh` 软限幅防大喊爆音），显著改善中文前后鼻音与轻声的识别准确率。
+- **修复 `gemini-live-1` 极短句 `generationComplete` 提前触发结算的时序问题**：`parse_server_content()` 严格以 `turnComplete` 作为回合结束信号，保证短句音频完整播报完毕后再结算。
+
 ## [0.9.3] - 2027-01-01
 
 ### Fixed

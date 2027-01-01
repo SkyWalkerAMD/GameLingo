@@ -141,6 +141,72 @@ def _lowpass_antialias(mono: np.ndarray, src_rate: int, dst_rate: int) -> np.nda
     return np.convolve(mono, h, mode="same").astype(np.float32)
 
 
+class VoicePreProcessor:
+    """Stateful studio-style mic conditioner: click-free rumble/DC filter + soft speech AGC.
+
+    - Removes DC offset & low-frequency desk/fan rumble (< ~70 Hz) via O(N) moving-average HPF
+      with overlap state (zero clicks across 50 ms chunks).
+    - Boosts quiet wireless headset microphones toward target RMS (~0.14 / -17 dBFS) ONLY when
+      above noise_floor (never pumps quiet room hiss), with fast shout attack and tanh soft limiter.
+    """
+
+    def __init__(
+        self,
+        *,
+        sample_rate: int = 16000,
+        hpf_window: int = 141,
+        target_rms: float = 0.14,
+        noise_floor: float = 0.006,
+        max_gain: float = 4.0,
+        min_gain: float = 0.65,
+    ) -> None:
+        self._sample_rate = max(8000, int(sample_rate))
+        self._win = max(15, int(hpf_window))
+        self.target_rms = float(target_rms)
+        self.noise_floor = float(noise_floor)
+        self.max_gain = float(max_gain)
+        self.min_gain = float(min_gain)
+        self._tail = np.zeros(self._win - 1, dtype=np.float32)
+        self._gain = 1.0
+
+    def reset(self) -> None:
+        self._tail = np.zeros(self._win - 1, dtype=np.float32)
+        self._gain = 1.0
+
+    def process(self, pcm16_16k: bytes) -> bytes:
+        if not pcm16_16k:
+            return b""
+        x = np.frombuffer(pcm16_16k, dtype=np.int16).astype(np.float32) / 32768.0
+        if x.size == 0:
+            return b""
+
+        # Overlap-save O(N) causal DC + low-frequency rumble remover
+        w = self._win
+        ext = np.concatenate([self._tail, x])
+        cs = np.empty(ext.size + 1, dtype=np.float32)
+        cs[0] = 0.0
+        np.cumsum(ext, out=cs[1:])
+        low = (cs[w:] - cs[:-w]) / float(w)
+        y = x - low
+        self._tail = ext[-(w - 1) :].copy()
+
+        # Speech-aware soft AGC (quiet room stays at 1.0x, voice rises smoothly toward target_rms)
+        rms = float(np.sqrt(np.mean(y * y)))
+        if rms < self.noise_floor:
+            self._gain = self._gain * 0.92 + 1.0 * 0.08
+        else:
+            desired = min(self.max_gain, max(self.min_gain, self.target_rms / rms))
+            if desired < self._gain:
+                self._gain = self._gain * 0.45 + desired * 0.55
+            else:
+                self._gain = self._gain * 0.72 + desired * 0.28
+
+        out = y * self._gain
+        # Smooth tanh soft limiter prevents hard clipping on sudden loud callouts
+        out = 0.92 * np.tanh(out / 0.92)
+        return np.clip(out * 32767.0, -32768.0, 32767.0).astype(np.int16).tobytes()
+
+
 def downmix_and_resample_pcm16(
     raw_bytes: bytes,
     src_rate: int,
@@ -716,6 +782,7 @@ class StreamingMicListener:
             return
         stream = None
         was_blocked = False
+        preproc = VoicePreProcessor(sample_rate=16000)
         try:
             src_rate = max(8000, self._device.default_sample_rate)
             src_ch = max(1, min(2, self._device.max_input_channels))
@@ -740,6 +807,7 @@ class StreamingMicListener:
                 gate = self._echo_gate
                 if gate is not None and gate.is_blocked():
                     if not was_blocked:
+                        preproc.reset()
                         for kind, _data in self._segmenter.flush():
                             if kind == "end":
                                 self._on_end()
@@ -748,7 +816,7 @@ class StreamingMicListener:
                     continue
                 was_blocked = False
 
-                pcm16k = downmix_and_resample_pcm16(raw, src_rate, src_ch, 16000)
+                pcm16k = preproc.process(downmix_and_resample_pcm16(raw, src_rate, src_ch, 16000))
                 events = self._segmenter.feed(pcm16k)
                 self._on_level(self._segmenter.meter_level)
                 for kind, data in events:
@@ -836,6 +904,7 @@ class LivePttMicStreamer:
                 input_device_index=device.index,
             )
             start_t = time.monotonic()
+            preproc = VoicePreProcessor(sample_rate=16000)
             # Buffer the first 100 ms (3200 bytes) before streaming so accidental tiny taps
             # never send dangling fragments without audioStreamEnd.
             min_onset_bytes = 3200
@@ -843,7 +912,7 @@ class LivePttMicStreamer:
             streaming_started = False
             while not self._stop_event.is_set() and (time.monotonic() - start_t) < 15.0:
                 raw = stream.read(chunk_frames, exception_on_overflow=False)
-                pcm16k = downmix_and_resample_pcm16(raw, src_rate, src_ch, 16000)
+                pcm16k = preproc.process(downmix_and_resample_pcm16(raw, src_rate, src_ch, 16000))
                 self._on_level(min(1.0, pcm16_rms(pcm16k) * 14.0))
                 if not pcm16k:
                     continue

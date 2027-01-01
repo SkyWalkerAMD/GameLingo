@@ -25,6 +25,7 @@ from gamelingo.audio import (
     EchoGate,
     StreamingVadSegmenter,
     VadSegmenter,
+    VoicePreProcessor,
     _PortAudioManager,
     devices_share_endpoint,
     downmix_and_resample_pcm16,
@@ -257,6 +258,31 @@ class TestAudioUtils(unittest.TestCase):
         loud = _make_sine_pcm16(440.0, 0.05, rate=24000, amp=0.5)
         half = prepare_output_pcm16(loud, 24000, 24000, 1, gain=0.5)
         self.assertAlmostEqual(pcm16_rms(half), pcm16_rms(loud) * 0.5, places=2)
+
+    def test_voice_preprocessor_removes_dc_boosts_quiet_speech_and_keeps_noise_quiet(self) -> None:
+        vp = VoicePreProcessor(sample_rate=16000)
+        # 1. Pure DC offset (0.2) must collapse near 0 after initial settle
+        dc_frame = (np.full(800, 0.2, dtype=np.float32) * 32767.0).astype(np.int16).tobytes()
+        vp.process(dc_frame)
+        dc_out = vp.process(dc_frame)
+        self.assertLess(pcm16_rms(dc_out), 0.005)
+
+        # 2. Very quiet room noise (< noise_floor) must NOT be amplified
+        vp.reset()
+        tiny = _make_sine_pcm16(400.0, 0.05, rate=16000, amp=0.003)
+        tiny_out = vp.process(tiny)
+        self.assertLess(pcm16_rms(tiny_out), 0.005)
+
+        # 3. Quiet wireless headset speech (~0.03 RMS) should be lifted cleanly toward ~0.12
+        vp.reset()
+        quiet_voice = _make_sine_pcm16(400.0, 0.05, rate=16000, amp=0.04)
+        rms_in = pcm16_rms(quiet_voice)
+        out = quiet_voice
+        for _ in range(6):
+            out = vp.process(quiet_voice)
+        rms_out = pcm16_rms(out)
+        self.assertGreater(rms_out, rms_in * 2.2)
+        self.assertLess(rms_out, 0.25)
 
     def test_routing_defaults_and_validation(self) -> None:
         self.assertEqual(
