@@ -2,6 +2,16 @@
 
 所有日期均按 **Asia/Tokyo (UTC+9 / JST)** 记录。
 
+## [0.9.0] - 2027-01-01
+
+### Added
+- **「音色工坊」：Gemini Voice Design 定制角色声线（预置 *Summer Pockets* 鸣濑白羽风等 4 套模板）+ 2,000+ 真人扩展音色库**：
+  - 新增 `gamelingo/voices.py` 与 `gamelingo/voice_studio.py`，接入 `v1beta /voices` 扩展音色库检索、自定义声线创建/删除，以及 `gemini-3.8-flash-lite-tts` / `gemini-3.8-flash-tts` 的 24 kHz 原始 PCM（`audio/l16`）流式 SSE 语音合成。
+  - 预置 **鸣濑白羽风（清冷轻柔）**、**空门苍风（慵懒俏皮）**、**久岛鸥风（爽朗元气）**、**䌷文德斯风（软萌轻甜）** 4 套声线模板与 4 套开黑语气预设（`speech_metadata.style`），支持在工坊内一键生成并直接从耳机试听。
+  - 主界面默认音色下拉框扩充为自然真人感精选列表（默认 `Achernar`，含 `Leda`、`Vindemiatrix`、`Callirrhoe`、`Sulafat` 等）并开放 **`复刻本人原声`**（配合 `gemini-4-live-translate` 实时复刻说话人原声）。
+  - 升级 `build_outgoing_setup()` 提示词为自然真人开黑口语风格，消除客服播报腔与“人机感”。
+  - 智能双引擎发声路由：选中定制声线（`voice_...`）或强制 3.8 TTS 引擎时，自动静默 Live 原音频并将译文流式送入 `gemini-3.8-flash-lite-tts` 合成输出至 `CABLE Input`；选中预设音色时保持 `gemini-live-1` 亚秒级直连。
+
 ## [0.8.0] - 2026-12-27
 
 ### Added

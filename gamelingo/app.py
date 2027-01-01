@@ -1,4 +1,4 @@
-"""Main dark desktop control panel GUI for GameLingo (v0.8.0: Dual Silero AI VAD + Toggle/Hold/OpenMic)."""
+"""Main dark desktop control panel GUI for GameLingo (v0.9.0: Voice Studio + Shiroha Voice Design + Dual Silero AI VAD)."""
 
 from __future__ import annotations
 
@@ -44,6 +44,13 @@ from .gemini_live_client import GeminiLiveClient, PersistentLiveSession
 from .hotkey import GlobalHotkeyWatcher, capture_next_pressed_key, is_running_as_admin
 from .overlay import SubtitleOverlay
 from .vad import try_create_silero_detector
+from .voice_studio import VoiceStudioDialog
+from .voices import (
+    GeminiVoicesClient,
+    is_custom_voice_id,
+    resolve_tts_model,
+    should_use_expressive_tts,
+)
 
 GEMINI_MODELS: list[tuple[str, str]] = [
     ("Gemini Live 1 (gemini-live-1 · 默认)", "gemini-live-1"),
@@ -161,6 +168,15 @@ class GameLingoApp:
             api_key=self.cfg.effective_gemini_api_key(),
             model=model_id,
         )
+        self.voices_client = GeminiVoicesClient(api_key=self.cfg.effective_gemini_api_key())
+        self._voice_options: list[tuple[str, str]] = list(GEMINI_LIVE_VOICES)
+        self._ensure_voice_option(self.cfg.gemini_voice_name, self.cfg.gemini_voice_label)
+        self._voice_studio: VoiceStudioDialog | None = None
+        self._speak_tts_queue: queue.Queue[str | None] = queue.Queue()
+        self._speak_tts_thread = threading.Thread(
+            target=self._speak_tts_worker_loop, name="GameLingo-38TTS", daemon=True
+        )
+        self._speak_tts_thread.start()
         self.outgoing_player = AudioPlayer()
         self.listen_play_gate = EchoGate(tail_s=0.28)
         self.listen_player = StreamingAudioPlayer(
@@ -228,8 +244,8 @@ class GameLingoApp:
 
         self.root = tk.Tk()
         self.root.title(f"{__app_name__} v{__version__} - Gemini Live 全球 70+ 语言实时双向同传")
-        self.root.geometry("990x825")
-        self.root.minsize(890, 745)
+        self.root.geometry("1010x850")
+        self.root.minsize(910, 760)
         self.root.configure(bg="#0b1120")
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -259,11 +275,11 @@ class GameLingoApp:
         self._hotkey_watcher.start()
         self._poll_ui_queue()
         if self._neural_vad_ready and self.var_neural_vad.get():
-            self._log("就绪：v0.8.0 已启用双路 AI 人声过滤（Silero VAD ONNX），自动屏蔽枪声、爆炸、脚步与机械键盘声。")
+            self._log("就绪：v0.9.0 已启用双路 AI 人声过滤（Silero VAD）+ 音色工坊（鸣濑白羽定制声线 & 2,000+ 真人音色库）。")
         elif self._neural_vad_ready:
-            self._log("就绪：v0.8.0 当前处于音量阈值模式（可随时勾选顶部「AI 人声过滤」抗枪声/脚步/键盘）。")
+            self._log("就绪：v0.9.0 当前处于音量阈值模式（可随时勾选顶部「AI 人声过滤」）。")
         else:
-            self._log("就绪：v0.8.0 未加载 ONNX 人声模型，已自动回退至音量阈值模式。")
+            self._log("就绪：v0.9.0 未加载 ONNX 人声模型，已自动回退至音量阈值模式。")
         if not is_running_as_admin():
             self._log("提示：如在反作弊/管理员权限游戏内全局热键不响应，右键以管理员身份运行 GameLingo 即可。")
 
@@ -317,6 +333,12 @@ class GameLingoApp:
         style.configure("TEntry", fieldbackground="#0f172a", foreground="#f8fafc", insertcolor="#f8fafc")
         style.configure("TSpinbox", fieldbackground="#0f172a", foreground="#f8fafc", background="#1e293b", arrowcolor="#e2e8f0")
         style.configure("Horizontal.TProgressbar", troughcolor="#1e293b", background="#38bdf8", thickness=10)
+        style.configure("TNotebook", background=bg, borderwidth=0)
+        style.configure("TNotebook.Tab", background="#1e293b", foreground="#cbd5e1", padding=(10, 5))
+        style.map("TNotebook.Tab", background=[("selected", "#0284c7")], foreground=[("selected", "#ffffff")])
+        style.configure("Treeview", background="#0f172a", foreground="#e2e8f0", fieldbackground="#0f172a", rowheight=22)
+        style.map("Treeview", background=[("selected", "#0284c7")], foreground=[("selected", "#ffffff")])
+        style.configure("Treeview.Heading", background="#1e293b", foreground="#7dd3fc", font=("Microsoft YaHei UI", 8, "bold"))
         self.root.option_add("*TCombobox*Listbox.background", "#0f172a")
         self.root.option_add("*TCombobox*Listbox.foreground", "#f8fafc")
         self.root.option_add("*TCombobox*Listbox.selectBackground", "#0284c7")
@@ -346,7 +368,7 @@ class GameLingoApp:
         self.var_mic_vad = tk.DoubleVar(value=self.cfg.mic_vad_threshold)
         self.var_duck_mic = tk.BooleanVar(value=self.cfg.speak_duck_during_listen)
         self.var_speak_tgt = tk.StringVar(value=_code_to_label(TARGET_LANGUAGES, self.cfg.speak_target_lang))
-        self.var_voice = tk.StringVar(value=_code_to_label(GEMINI_LIVE_VOICES, self.cfg.gemini_voice_name))
+        self.var_voice = tk.StringVar(value=_code_to_label(self._voice_options, self.cfg.gemini_voice_name))
 
         self.var_overlay_on = tk.BooleanVar(value=self.cfg.overlay_enabled)
         self.var_overlay_lock = tk.BooleanVar(value=self.cfg.overlay_click_through)
@@ -364,7 +386,7 @@ class GameLingoApp:
         ttk.Label(header, text=f"{__app_name__} v{__version__}", style="Title.TLabel").pack(side="left")
         ttk.Label(
             header,
-            text="  双路 Silero AI 人声过滤 · 切换/长按/自由麦 · 耳机中文播报 + 70+ 语言",
+            text="  音色工坊(白羽定制+2000真人声) · 双路 Silero AI 降噪 · 70+ 语言同传",
             style="Sub.TLabel",
         ).pack(side="left", pady=(4, 0))
         self.btn_refresh = ttk.Button(
@@ -545,20 +567,17 @@ class GameLingoApp:
         ttk.Label(speak_card, text="目标/音色:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=2)
         out_row = ttk.Frame(speak_card, style="Card.TFrame")
         out_row.grid(row=4, column=1, sticky="ew", pady=2)
-        ttk.Combobox(out_row, textvariable=self.var_speak_tgt, values=[x[0] for x in TARGET_LANGUAGES], state="readonly", width=13).pack(side="left")
-        ttk.Combobox(out_row, textvariable=self.var_voice, values=[x[0] for x in GEMINI_LIVE_VOICES], state="readonly", width=14).pack(side="left", padx=(6, 0), fill="x", expand=True)
-        ttk.Checkbutton(
+        ttk.Combobox(out_row, textvariable=self.var_speak_tgt, values=[x[0] for x in TARGET_LANGUAGES], state="readonly", width=12).pack(side="left")
+        self.cb_voice = ttk.Combobox(
             out_row,
-            text="提示音",
-            variable=self.var_hotkey_beep,
-            command=lambda: self._apply_speak_controls_live(restart_if_active=False),
-        ).pack(side="right", padx=(4, 0))
-        ttk.Checkbutton(
-            out_row,
-            text="暂避麦",
-            variable=self.var_duck_mic,
-            command=lambda: self._apply_speak_controls_live(restart_if_active=False),
-        ).pack(side="right", padx=(4, 0))
+            textvariable=self.var_voice,
+            values=[x[0] for x in self._voice_options],
+            state="readonly",
+            width=22,
+        )
+        self.cb_voice.pack(side="left", padx=(6, 0), fill="x", expand=True)
+        self.cb_voice.bind("<<ComboboxSelected>>", lambda _e: self._apply_speak_controls_live(restart_if_active=True))
+        ttk.Button(out_row, text="音色工坊", style="Accent.TButton", command=self._open_voice_studio).pack(side="right", padx=(6, 0))
 
         self.lbl_mic_vad = ttk.Label(speak_card, text="麦人声率:", style="Card.TLabel")
         self.lbl_mic_vad.grid(row=5, column=0, sticky="w", pady=2)
@@ -582,8 +601,25 @@ class GameLingoApp:
         self.pb_mic = ttk.Progressbar(mvad_row, orient="horizontal", mode="determinate", maximum=100, length=100)
         self.pb_mic.pack(side="right", padx=(8, 0))
 
+        opts_row = ttk.Frame(speak_card, style="Card.TFrame")
+        opts_row.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(3, 0))
+        self.lbl_voice_engine = ttk.Label(opts_row, text="", style="Auto.TLabel")
+        self.lbl_voice_engine.pack(side="left")
+        ttk.Checkbutton(
+            opts_row,
+            text="提示音",
+            variable=self.var_hotkey_beep,
+            command=lambda: self._apply_speak_controls_live(restart_if_active=False),
+        ).pack(side="right", padx=(6, 0))
+        ttk.Checkbutton(
+            opts_row,
+            text="播报时暂避麦",
+            variable=self.var_duck_mic,
+            command=lambda: self._apply_speak_controls_live(restart_if_active=False),
+        ).pack(side="right", padx=(6, 0))
+
         self.lbl_speak_route = ttk.Label(speak_card, text="", style="Muted.TLabel")
-        self.lbl_speak_route.grid(row=6, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.lbl_speak_route.grid(row=7, column=0, columnspan=2, sticky="w", pady=(3, 0))
 
         # Card 4: Overlay & quick test bar
         ov_card = ttk.Labelframe(self.root, text="4. 字幕浮窗与语音测试", padding=9)
@@ -699,6 +735,17 @@ class GameLingoApp:
         self.cfg.mic_device_name = self.var_mic.get() or self.cfg.mic_device_name
         self.cfg.tts_output_device_name = self.var_output.get() or self.cfg.tts_output_device_name
         self.cfg.speak_duck_during_listen = bool(self.var_duck_mic.get())
+        self.cfg.gemini_voice_name = _label_to_code(self._voice_options, self.var_voice.get(), "Achernar")
+
+        use_38 = should_use_expressive_tts(self.cfg.gemini_voice_name, self.cfg.speak_voice_engine)
+        if use_38:
+            eng_txt = f"发声引擎：{resolve_tts_model(self.cfg.speak_voice_engine)} (高自然度定制声)"
+        elif self.cfg.gemini_voice_name == "replicate":
+            eng_txt = "发声引擎：Live Translate 本人原声复刻"
+        else:
+            eng_txt = f"发声引擎：Gemini Live 亚秒直连 ({self.cfg.gemini_voice_name})"
+        if hasattr(self, "lbl_voice_engine"):
+            self.lbl_voice_engine.configure(text=eng_txt)
 
         route_kind, route_hint = validate_speak_routing(self.var_mic.get(), self.var_output.get())
         route_style = (
@@ -727,7 +774,11 @@ class GameLingoApp:
         model_id = _label_to_code(GEMINI_MODELS, self.var_gemini_model.get(), "gemini-live-1")
         self.cfg.backend = "gemini_live_translate" if model_id == "gemini-4-live-translate" else "gemini_live_1"
         self.cfg.gemini_api_key = self.var_gemini_key.get().strip()
-        self.cfg.gemini_voice_name = _label_to_code(GEMINI_LIVE_VOICES, self.var_voice.get(), "Fola")
+        self.cfg.gemini_voice_name = _label_to_code(self._voice_options, self.var_voice.get(), "Achernar")
+        if is_custom_voice_id(self.cfg.gemini_voice_name) or self.cfg.gemini_voice_name not in {c for _, c in GEMINI_LIVE_VOICES}:
+            self.cfg.gemini_voice_label = self.var_voice.get()
+        else:
+            self.cfg.gemini_voice_label = ""
         self.cfg.preset_name = "通用 (Generic)"
         self.cfg.listen_target_lang = _label_to_code(TARGET_LANGUAGES, self.var_listen_tgt.get(), "zh-CN")
         if self.var_loopback.get().strip():
@@ -760,6 +811,7 @@ class GameLingoApp:
 
         self.gemini_client.set_api_key(self.cfg.effective_gemini_api_key())
         self.gemini_client.set_model(model_id)
+        self.voices_client.set_api_key(self.cfg.effective_gemini_api_key())
         self._hotkey_watcher.update(self.cfg.ptt_key, self.cfg.ptt_mode)
         self._apply_vad_live()
         self._apply_listen_audio_output()
@@ -847,6 +899,92 @@ class GameLingoApp:
             return False
         return True
 
+    def _ensure_voice_option(self, voice_id: str, display_label: str = "") -> str:
+        vid = (voice_id or "").strip()
+        if not vid:
+            return self._voice_options[0][0]
+        for lbl, code in self._voice_options:
+            if code == vid:
+                return lbl
+        if display_label and display_label.strip():
+            lbl = display_label.strip()
+        elif is_custom_voice_id(vid):
+            lbl = f"✨ 定制声线 ({vid[:14]}...)"
+        else:
+            lbl = f"🎙️ {vid} (扩展库)"
+        self._voice_options.insert(0, (lbl, vid))
+        if hasattr(self, "cb_voice"):
+            self.cb_voice["values"] = [x[0] for x in self._voice_options]
+        return lbl
+
+    def _open_voice_studio(self) -> None:
+        if not self._ensure_api_key():
+            return
+        if self._voice_studio is not None and self._voice_studio.winfo_exists():
+            self._voice_studio.lift()
+            self._voice_studio.focus_force()
+            return
+        self._voice_studio = VoiceStudioDialog(
+            self.root,
+            voices_client=self.voices_client,
+            current_voice_id=self.cfg.gemini_voice_name,
+            current_style=self.cfg.speak_voice_style,
+            current_engine=self.cfg.speak_voice_engine,
+            on_play_preview=self._play_headset_preview_pcm,
+            on_apply_voice=self._on_voice_studio_apply,
+        )
+
+    def _play_headset_preview_pcm(self, pcm: bytes, sample_rate: int) -> None:
+        if not pcm:
+            return
+        dev = find_device_by_name(self.devices.outputs, self.var_listen_out.get())
+        if dev is None and self.devices.outputs:
+            dev = self.devices.outputs[0]
+        if dev is None:
+            return
+        self.listen_play_gate.set_playing(True)
+        try:
+            self.outgoing_player.play(pcm, sample_rate, dev, gain=self.cfg.listen_volume)
+        finally:
+            self.listen_play_gate.set_playing(False)
+
+    def _on_voice_studio_apply(self, voice_id: str, display_name: str, engine: str, style: str) -> None:
+        prefix = "✨ " if is_custom_voice_id(voice_id) else "🎙️ "
+        tag = " [定制]" if is_custom_voice_id(voice_id) else " [扩展]"
+        pretty = f"{prefix}{display_name}{tag}" if not display_name.startswith(prefix) else display_name
+        lbl = self._ensure_voice_option(voice_id, pretty)
+        self.cfg.gemini_voice_name = voice_id
+        self.cfg.gemini_voice_label = lbl
+        self.cfg.speak_voice_engine = engine
+        if style:
+            self.cfg.speak_voice_style = style
+        self.var_voice.set(lbl)
+        self._apply_speak_controls_live(restart_if_active=True)
+        save_config(self._collect_config())
+        self._log(f"[音色工坊] 已切换并保存回队友音色：{lbl} (引擎={engine})")
+
+    def _speak_tts_worker_loop(self) -> None:
+        while True:
+            text = self._speak_tts_queue.get()
+            if text is None:
+                return
+            if self._shutting_down:
+                continue
+            voice_id = self.cfg.gemini_voice_name
+            model = resolve_tts_model(self.cfg.speak_voice_engine)
+            style = self.cfg.speak_voice_style
+            try:
+                self.voices_client.stream_tts_pcm24k(
+                    text,
+                    voice_id,
+                    model=model,
+                    style=style,
+                    on_chunk=self.speak_player.enqueue_chunk,
+                    on_done=self.speak_player.end_turn,
+                )
+            except GcpApiError as exc:
+                self._ui_queue.put(("log", f"[3.8 TTS 合成错误] {exc}"))
+
     def _ensure_speak_session(self) -> bool:
         """Ensure outgoing persistent WebSocket and speak_player are up."""
         out = find_device_by_name(self.devices.outputs, self.var_output.get())
@@ -855,6 +993,9 @@ class GameLingoApp:
         self.speak_player.configure(device=out, gain=1.0, enabled=True, echo_gate=None)
         if self._live_speak_session is None:
             model_id = self._resolve_model_from_cfg()
+            use_38 = should_use_expressive_tts(self.cfg.gemini_voice_name, self.cfg.speak_voice_engine)
+            if self.cfg.gemini_voice_name == "replicate" and model_id != "gemini-4-live-translate":
+                self._log("[提示] 「复刻本人原声」需将顶部 Live 模型切为 gemini-4-live-translate，当前已暂用 Achernar。")
             self._live_speak_session = PersistentLiveSession(
                 api_key=self.cfg.effective_gemini_api_key(),
                 model=model_id,
@@ -862,6 +1003,7 @@ class GameLingoApp:
                 voice_name=self.cfg.gemini_voice_name,
                 phrases=self.cfg.effective_phrases(),
                 direction="outgoing",
+                suppress_audio=use_38,
                 on_audio_chunk=self.speak_player.enqueue_chunk,
                 on_audio_turn_end=self.speak_player.end_turn,
                 on_turn_complete=self._on_live_speak_turn_complete,
@@ -1161,6 +1303,8 @@ class GameLingoApp:
             return
         self._ui_queue.put(("subtitle", ("out", orig, trans or "(语音已发送)", "")))
         self._ui_queue.put(("log", f"[说] {orig or '(语音)'}  =>  {trans or '(语音已输出)'}"))
+        if trans and should_use_expressive_tts(self.cfg.gemini_voice_name, self.cfg.speak_voice_engine):
+            self._speak_tts_queue.put(trans)
 
     def _run_listen_voice_test(self) -> None:
         if not self._ensure_api_key():
@@ -1206,13 +1350,25 @@ class GameLingoApp:
                 voice_name=self.cfg.gemini_voice_name,
                 phrases=self.cfg.effective_phrases(),
             )
-            if res.translated_text or text:
-                self._ui_queue.put(("subtitle", ("out", res.original_text or text, res.translated_text or "(语音已发送)", "")))
-                self._ui_queue.put(("log", f"[说] {res.original_text or text}  =>  {res.translated_text or '(语音已输出)'}"))
-            if res.audio_pcm24k:
-                out = find_device_by_name(self.devices.outputs, self.cfg.tts_output_device_name)
-                if out is not None:
-                    self.outgoing_player.play(res.audio_pcm24k, 24000, out)
+            translated = res.translated_text or text
+            if translated:
+                self._ui_queue.put(("subtitle", ("out", res.original_text or text, translated, "")))
+                self._ui_queue.put(("log", f"[说] {res.original_text or text}  =>  {translated}"))
+            out = find_device_by_name(self.devices.outputs, self.cfg.tts_output_device_name)
+            if out is None:
+                return
+            if should_use_expressive_tts(self.cfg.gemini_voice_name, self.cfg.speak_voice_engine):
+                model = resolve_tts_model(self.cfg.speak_voice_engine)
+                pcm24k = self.voices_client.stream_tts_pcm24k(
+                    translated,
+                    self.cfg.gemini_voice_name,
+                    model=model,
+                    style=self.cfg.speak_voice_style,
+                )
+                if pcm24k:
+                    self.outgoing_player.play(pcm24k, 24000, out)
+            elif res.audio_pcm24k:
+                self.outgoing_player.play(res.audio_pcm24k, 24000, out)
         except GcpApiError as exc:
             self._ui_queue.put(("log", f"[播报测试错误] {exc}"))
 
@@ -1283,6 +1439,7 @@ class GameLingoApp:
     def _on_close(self) -> None:
         self._shutting_down = True
         save_config(self._collect_config())
+        self._speak_tts_queue.put(None)
         self._hotkey_watcher.stop()
         self._stop_listen()
         self._stop_speak()

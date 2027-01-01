@@ -1,6 +1,6 @@
-# GameLingo 架构说明（v0.8.0）
+# GameLingo 架构说明（v0.9.0）
 
-GameLingo 是面向 Windows 的全游戏通用实时双向语音同传桌面工具。`v0.8.0` 采用 **Gemini Live API（`v1beta BidiGenerateContent` 双向持久 WebSocket 长连接）** + **双路本地 Silero VAD ONNX 神经网络人声过滤** + 进程级序列化 `_PortAudioManager` 音频引擎，默认模型为 **`gemini-live-1`**（支持全球 70+ 语言全自动检测，可选切换 `gemini-4-live-translate`）。
+GameLingo 是面向 Windows 的全游戏通用实时双向语音同传桌面工具。`v0.9.0` 采用 **Gemini Live API（`v1beta BidiGenerateContent` 双向持久 WebSocket 长连接）** + **Gemini Voices API / 3.8 Streaming TTS 音色工坊** + **双路本地 Silero VAD ONNX 神经网络人声过滤** + 进程级序列化 `_PortAudioManager` 音频引擎，默认模型为 **`gemini-live-1`**（支持全球 70+ 语言全自动检测，可选切换 `gemini-4-live-translate` 实现本人原声复刻）。
 
 ## 整体数据流
 
@@ -22,9 +22,11 @@ GameLingo 是面向 Windows 的全游戏通用实时双向语音同传桌面工�
         │  全局热键 (12 ms GetAsyncKeyState: T / Y / MOUSE4 / MOUSE5, toggle / hold / open_mic)
         │  StreamingMicListener + 独立 Silero VAD ONNX (抗键盘/鼠标/风扇声) 或 LivePttMicStreamer (Hold)
         ▼
-  16 kHz Mono PCM16 ──► 持久 WebSocket Gemini Live (AUDIO 输出, 默认 Fola)
-        ▼
-  24 kHz 译文流式播报 ──► [送入虚拟线: CABLE Input] ══▶ [游戏拾音: CABLE Output] ──► 队友听到译文
+  16 kHz Mono PCM16 ──► 持久 WebSocket Gemini Live (去人机化自然开黑口语)
+        ├──► [预设音色 / 本人原声复刻] 24 kHz 亚秒直连流式播报 ──► [送入虚拟线: CABLE Input]
+        └──► [定制声线 voice_... / 3.8 TTS 引擎] 译文 ──► gemini-3.8-flash-lite-tts (audio/l16 流式 + speech_metadata.style) ──► [送入虚拟线: CABLE Input]
+                                                                                                                                    ║
+                                                                                                                      [游戏拾音: CABLE Output] ──► 队友听到自然人声
 ```
 
 ## 长连接省流与低延迟策略

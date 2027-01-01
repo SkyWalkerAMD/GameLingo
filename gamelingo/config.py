@@ -113,11 +113,18 @@ BACKENDS: list[tuple[str, str]] = [
 ]
 
 GEMINI_LIVE_VOICES: list[tuple[str, str]] = [
-    ("Fola (默认自然声)", "Fola"),
-    ("Kore (女声/清晰)", "Kore"),
-    ("Puck (男声/轻快)", "Puck"),
-    ("Charon (男声/沉稳)", "Charon"),
-    ("Aoede (女声/温和)", "Aoede"),
+    ("Achernar (清冷轻柔 · 白羽向)", "Achernar"),
+    ("Leda (青春元气 · 鸥向)", "Leda"),
+    ("Vindemiatrix (温柔软声 · 䌷向)", "Vindemiatrix"),
+    ("Callirrhoe (随性自然 · 苍向)", "Callirrhoe"),
+    ("Sulafat (温暖自然女声)", "Sulafat"),
+    ("Zephyr (明朗清脆)", "Zephyr"),
+    ("Aoede (轻松自然)", "Aoede"),
+    ("Zubenelgenubi (随性休闲男声)", "Zubenelgenubi"),
+    ("Achird (亲切自然男声)", "Achird"),
+    ("Puck (轻快活力男声)", "Puck"),
+    ("Fola (默认中性)", "Fola"),
+    ("复刻本人原声 (需 Live Translate 模型)", "replicate"),
 ]
 
 STT_MODELS: list[tuple[str, str]] = [
@@ -145,7 +152,13 @@ class AppConfig:
     backend: str = "gemini_live_1"  # "gemini_live_1", "gemini_live_translate", or "gcp"
     gcp_api_key: str = ""
     gemini_api_key: str = ""
-    gemini_voice_name: str = "Fola"
+    gemini_voice_name: str = "Achernar"
+    gemini_voice_label: str = ""
+    speak_voice_engine: str = "auto"  # "auto", "tts_38_lite", "tts_38_flash"
+    speak_voice_style: str = (
+        "soft-spoken, calm and slightly cool young teammate on voice chat, "
+        "natural human pacing with subtle alertness"
+    )
     stt_model: str = "default"
     preset_name: str = "通用 (Generic)"
     custom_phrases: list[str] = field(default_factory=list)

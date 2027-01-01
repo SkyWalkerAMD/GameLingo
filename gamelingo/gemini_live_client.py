@@ -173,6 +173,16 @@ def build_outgoing_setup(
             }
         return {"setup": setup}
 
+    # Custom Voice Design IDs (voice_...) are not accepted on Live WebSocket; fall back to
+    # a neutral Live voice because outgoing audio will be synthesized by Gemini 3.8 TTS instead.
+    live_voice = (voice_name or "Achernar").strip()
+    if (
+        live_voice.lower().startswith("voice_")
+        or live_voice.lower().startswith("voicekey_")
+        or live_voice.lower() == "replicate"
+    ):
+        live_voice = "Achernar"
+
     return {
         "setup": {
             "model": f"models/{model}",
@@ -180,10 +190,11 @@ def build_outgoing_setup(
                 "parts": [
                     {
                         "text": (
-                            f"You are a real-time game voice interpreter. "
-                            f"Translate the user's speech directly into natural, brief spoken {target_lang} "
-                            f"for tactical game team comms. Speak ONLY the translation. "
-                            f"NEVER answer the message, NEVER add commentary, and NEVER greet."
+                            f"You are a real-time game voice interpreter speaking for a player on squad voice chat. "
+                            f"Translate the player's speech directly into natural, casual, human-sounding spoken {target_lang} "
+                            f"the way real gamers talk to teammates (use natural contractions, relaxed human cadence, "
+                            f"and matching emotional energy — NEVER sound like a robotic announcer or formal customer-service AI). "
+                            f"Speak ONLY the translated callout. NEVER answer the player, NEVER add commentary, and NEVER greet."
                             + glossary
                         )
                     }
@@ -195,7 +206,7 @@ def build_outgoing_setup(
                 "responseModalities": ["AUDIO"],
                 "speechConfig": {
                     "voiceConfig": {
-                        "prebuiltVoiceConfig": {"voiceName": voice_name or "Fola"}
+                        "prebuiltVoiceConfig": {"voiceName": live_voice}
                     }
                 },
             },
@@ -534,6 +545,7 @@ class PersistentLiveListenSession:
         voice_name: str = "Fola",
         phrases: list[str] | None = None,
         direction: str = "incoming",
+        suppress_audio: bool = False,
         on_audio_chunk: Callable[[bytes], None] | None = None,
         on_audio_turn_end: Callable[[], None] | None = None,
         on_turn_complete: Callable[[str, str, str], None] | None = None,
@@ -543,9 +555,10 @@ class PersistentLiveListenSession:
         self._api_key = (api_key or "").strip()
         self._model = model
         self._target_lang = target_lang
-        self._voice_name = voice_name or "Fola"
+        self._voice_name = voice_name or "Achernar"
         self._phrases = list(phrases or [])
         self._direction = "outgoing" if direction == "outgoing" else "incoming"
+        self._suppress_audio = bool(suppress_audio)
         self._on_audio_chunk = on_audio_chunk
         self._on_audio_turn_end = on_audio_turn_end
         self._on_turn_complete = on_turn_complete
@@ -790,7 +803,7 @@ class PersistentLiveListenSession:
                         out_parts.append(out_t)
                     if lang and not detected_lang:
                         detected_lang = lang
-                    if aud and self._on_audio_chunk:
+                    if aud and (not self._suppress_audio) and self._on_audio_chunk:
                         self._on_audio_chunk(aud)
                     if done:
                         orig = "".join(in_parts).strip()
@@ -799,7 +812,7 @@ class PersistentLiveListenSession:
                         in_parts.clear()
                         out_parts.clear()
                         detected_lang = ""
-                        if self._on_audio_turn_end:
+                        if (not self._suppress_audio) and self._on_audio_turn_end:
                             self._on_audio_turn_end()
                         if (trans or orig) and self._on_turn_complete:
                             self._on_turn_complete(orig, trans, lang_final)

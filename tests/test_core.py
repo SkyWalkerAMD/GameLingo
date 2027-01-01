@@ -61,6 +61,15 @@ from gamelingo.vad import (
     is_neural_vad_available,
     resolve_silero_model_path,
 )
+from gamelingo.voices import (
+    VOICE_DESIGN_PRESETS,
+    GeminiVoicesClient,
+    build_tts_interaction_payload,
+    is_custom_voice_id,
+    parse_sse_audio_delta,
+    resolve_tts_model,
+    should_use_expressive_tts,
+)
 
 
 def _make_sine_pcm16(freq: float, duration_s: float, rate: int = 16000, amp: float = 0.25) -> bytes:
@@ -675,6 +684,83 @@ class TestSileroNeuralVad(unittest.TestCase):
         p_sil = det_b.speech_probability(bytes(1600))
         self.assertGreaterEqual(p_sil, 0.0)
         self.assertLessEqual(p_sil, 0.25)
+
+
+class TestVoicesAndVoiceDesign(unittest.TestCase):
+    def test_custom_voice_detection_and_engine_routing(self) -> None:
+        self.assertTrue(is_custom_voice_id("voice_abc123"))
+        self.assertTrue(is_custom_voice_id("voicekey_xyz"))
+        self.assertFalse(is_custom_voice_id("Achernar"))
+        self.assertFalse(is_custom_voice_id("replicate"))
+
+        # Custom voice always routes to 3.8 TTS even in "auto" mode
+        self.assertTrue(should_use_expressive_tts("voice_abc123", "auto"))
+        # Prebuilt voice uses Live direct in "auto", or 3.8 TTS when forced
+        self.assertFalse(should_use_expressive_tts("Achernar", "auto"))
+        self.assertTrue(should_use_expressive_tts("Achernar", "tts_38_lite"))
+        self.assertFalse(should_use_expressive_tts("replicate", "tts_38_lite"))
+        self.assertEqual(resolve_tts_model("auto"), "gemini-3.8-flash-lite-tts")
+        self.assertEqual(resolve_tts_model("tts_38_flash"), "gemini-3.8-flash-tts")
+        self.assertGreaterEqual(len(VOICE_DESIGN_PRESETS), 4)
+        self.assertIn("白羽", VOICE_DESIGN_PRESETS[0]["label"])
+
+    def test_live_outgoing_setup_sanitizes_custom_voice_id(self) -> None:
+        msg = build_outgoing_setup("gemini-live-1", target_lang="en", voice_name="voice_shiroha123")
+        v = msg["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"]
+        self.assertEqual(v, "Achernar")
+        sys_txt = msg["setup"]["systemInstruction"]["parts"][0]["text"]
+        self.assertIn("casual", sys_txt)
+
+    def test_tts_payload_and_sse_audio_delta_parsing(self) -> None:
+        payload = build_tts_interaction_payload(
+            "Watch your left!",
+            "voice_shiroha01",
+            model="gemini-3.8-flash-lite-tts",
+            style="soft-spoken and calm",
+            stream=True,
+        )
+        self.assertEqual(payload["model"], "gemini-3.8-flash-lite-tts")
+        self.assertFalse(payload["store"])
+        self.assertEqual(payload["generation_config"]["speech_config"], [{"voice": "voice_shiroha01"}])
+        self.assertEqual(payload["response_format"]["mime_type"], "audio/l16")
+        self.assertEqual(
+            payload["input"][0]["content"][0]["annotations"][0]["style"],
+            "soft-spoken and calm",
+        )
+
+        pcm = b"\x01\x02\x03\x04\x05\x06"
+        line = 'data: {"event_type":"step.delta","delta":{"type":"audio","data":"' + base64.b64encode(pcm).decode("ascii") + '"}}'
+        self.assertEqual(parse_sse_audio_delta(line), pcm)
+        zero_line = 'data: {"event_type":"step.delta","delta":{"type":"audio","data":"' + base64.b64encode(b"\x00\x00\x00\x00").decode("ascii") + '"}}'
+        self.assertEqual(parse_sse_audio_delta(zero_line), b"")
+        self.assertEqual(parse_sse_audio_delta("data: [DONE]"), b"")
+
+    def test_voices_client_header_auth_and_redaction(self) -> None:
+        secret = "FAKE_VOICE_KEY_999"
+        client = GeminiVoicesClient(secret)
+        mock_resp = MagicMock()
+        mock_resp.status_code = 403
+        mock_resp.json.return_value = {"error": {"message": f"Denied for {secret}"}}
+        with patch.object(client._session, "get", return_value=mock_resp) as mock_get:
+            with self.assertRaises(GcpApiError) as ctx:
+                client.list_voices()
+            self.assertNotIn(secret, str(ctx.exception))
+            self.assertIn("[REDACTED]", str(ctx.exception))
+            self.assertEqual(mock_get.call_args.kwargs["headers"]["x-goog-api-key"], secret)
+
+        mock_post_resp = MagicMock()
+        mock_post_resp.status_code = 200
+        mock_post_resp.json.return_value = {
+            "id": "voice_test_shiroha",
+            "displayName": "Shiroha Style",
+            "type": "prompted",
+            "languageCode": "en-US",
+        }
+        with patch.object(client._session, "post", return_value=mock_post_resp) as mock_post:
+            vp = client.create_designed_voice(display_name="Shiroha Style", prompt="Soft cool young female voice.")
+            self.assertEqual(vp.voice_id, "voice_test_shiroha")
+            sent_voice = mock_post.call_args.kwargs["json"]["voice"]
+            self.assertNotIn("model", sent_voice)
 
 
 if __name__ == "__main__":
