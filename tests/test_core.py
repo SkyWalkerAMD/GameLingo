@@ -508,6 +508,10 @@ class TestGeminiLiveClient(unittest.TestCase):
         self.assertEqual(setup["model"], "models/gemini-4-live-translate")
         self.assertEqual(setup["generationConfig"]["responseModalities"], ["AUDIO"])
         self.assertEqual(setup["generationConfig"]["translationConfig"]["targetLanguageCode"], "zh-CN")
+        msg_rep = build_incoming_setup("gemini-4-live-translate", target_lang="zh-CN", voice_name="replicate")
+        self.assertNotIn("speechConfig", msg_rep["setup"]["generationConfig"])
+        msg_custom = build_outgoing_setup("gemini-4-live-translate", target_lang="en", voice_name="voice_abc123")
+        self.assertNotIn("speechConfig", msg_custom["setup"]["generationConfig"])
 
     def test_outgoing_setup_live_1_uses_audio_and_voice(self) -> None:
         msg = build_outgoing_setup("gemini-live-1", target_lang="en", voice_name="Fola")

@@ -68,35 +68,41 @@ def build_incoming_setup(
         glossary = f" Keep or accurately translate these game terms: {sample}."
 
     if model == "gemini-4-live-translate":
-        return {
-            "setup": {
-                "model": f"models/{model}",
-                "systemInstruction": {
-                    "parts": [
-                        {
-                            "text": (
-                                "Translate game voice chat concisely and naturally."
-                                + glossary
-                            )
-                        }
-                    ]
+        setup_in: dict[str, Any] = {
+            "model": f"models/{model}",
+            "systemInstruction": {
+                "parts": [
+                    {
+                        "text": (
+                            "Translate game voice chat concisely and naturally."
+                            + glossary
+                        )
+                    }
+                ]
+            },
+            "inputAudioTranscription": {},
+            "outputAudioTranscription": {},
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "translationConfig": {
+                    "targetLanguageCode": target_lang,
+                    "echoTargetLanguage": False,
                 },
-                "inputAudioTranscription": {},
-                "outputAudioTranscription": {},
-                "generationConfig": {
-                    "responseModalities": ["AUDIO"],
-                    "translationConfig": {
-                        "targetLanguageCode": target_lang,
-                        "echoTargetLanguage": False,
-                    },
-                    "speechConfig": {
-                        "voiceConfig": {
-                            "prebuiltVoiceConfig": {"voiceName": voice_name or "Fola"}
-                        }
-                    },
-                },
-            }
+            },
         }
+        v_clean = (voice_name or "").strip()
+        if (
+            v_clean
+            and v_clean.lower() != "replicate"
+            and not v_clean.lower().startswith("voice_")
+            and not v_clean.lower().startswith("voicekey_")
+        ):
+            setup_in["generationConfig"]["speechConfig"] = {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {"voiceName": v_clean}
+                }
+            }
+        return {"setup": setup_in}
 
     # gemini-live-1 requires responseModalities=["AUDIO"]; incoming mode reads outputAudioTranscription
     # and ignores audio bytes so subtitles stay silent and never cover game footsteps.
@@ -166,10 +172,16 @@ def build_outgoing_setup(
                 },
             },
         }
-        # Only set fixed voice if caller requested one; omitting uses instant speaker voice replication.
-        if voice_name and voice_name != "replicate":
+        # Only set fixed voice if caller requested a valid prebuilt voice; omitting uses instant speaker voice replication.
+        v_clean = (voice_name or "").strip()
+        if (
+            v_clean
+            and v_clean.lower() != "replicate"
+            and not v_clean.lower().startswith("voice_")
+            and not v_clean.lower().startswith("voicekey_")
+        ):
             setup["generationConfig"]["speechConfig"] = {
-                "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice_name}}
+                "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": v_clean}}
             }
         return {"setup": setup}
 
@@ -219,6 +231,26 @@ def _strip_leading_zero_pcm(chunk: bytes) -> bytes:
     if len(chunk) <= 4 and all(b == 0 for b in chunk):
         return b""
     return chunk
+
+
+def _pcm16_rms_fast(chunk: bytes) -> float:
+    """Lightweight normalized RMS in [0.0, 1.0] for 16-bit LE PCM chunks."""
+    n = len(chunk) // 2
+    if n <= 0:
+        return 0.0
+    import array
+    import math
+
+    arr = array.array("h")
+    arr.frombytes(chunk[: n * 2])
+    acc = 0.0
+    # Stride by 4 samples for speed on 12 KB chunks while staying accurate
+    count = 0
+    for i in range(0, n, 4):
+        s = arr[i] / 32768.0
+        acc += s * s
+        count += 1
+    return math.sqrt(acc / count) if count else 0.0
 
 
 def parse_server_content(
@@ -790,6 +822,27 @@ class PersistentLiveListenSession:
                 in_parts: list[str] = []
                 out_parts: list[str] = []
                 detected_lang = ""
+                is_continuous_translate = self._model == "gemini-4-live-translate"
+                speaking_audio = False
+                silent_audio_streak = 0
+
+                def _flush_turn() -> None:
+                    nonlocal detected_lang, completed_turns
+                    orig = "".join(in_parts).strip()
+                    trans = "".join(out_parts).strip()
+                    lang_final = detected_lang
+                    in_parts.clear()
+                    out_parts.clear()
+                    detected_lang = ""
+                    if (not self._suppress_audio) and self._on_audio_turn_end:
+                        self._on_audio_turn_end()
+                    if (trans or orig) and self._on_turn_complete:
+                        self._on_turn_complete(orig, trans, lang_final)
+                    completed_turns += 1
+                    if not is_continuous_translate and completed_turns >= self.MAX_TURNS_PER_SESSION:
+                        rotate_needed.set()
+                        self._in_queue.put_nowait(("rotate_check", b""))
+
                 async for raw in ws:
                     data = json.loads(raw)
                     if "error" in data:
@@ -803,23 +856,40 @@ class PersistentLiveListenSession:
                         out_parts.append(out_t)
                     if lang and not detected_lang:
                         detected_lang = lang
-                    if aud and (not self._suppress_audio) and self._on_audio_chunk:
-                        self._on_audio_chunk(aud)
+
+                    if aud:
+                        if is_continuous_translate:
+                            # gemini-4-live-translate streams continuous silent PCM padding and
+                            # rarely emits turnComplete; gate silence chunks so EchoGate releases
+                            # and subtitles/logs flush promptly after each spoken sentence.
+                            rms = _pcm16_rms_fast(aud)
+                            if rms >= 0.003:
+                                speaking_audio = True
+                                silent_audio_streak = 0
+                                if (not self._suppress_audio) and self._on_audio_chunk:
+                                    self._on_audio_chunk(aud)
+                            elif speaking_audio:
+                                silent_audio_streak += 1
+                                if silent_audio_streak == 1:
+                                    if (not self._suppress_audio) and self._on_audio_chunk:
+                                        self._on_audio_chunk(aud)
+                                else:
+                                    speaking_audio = False
+                                    silent_audio_streak = 0
+                                    _flush_turn()
+                            elif in_parts or out_parts:
+                                silent_audio_streak += 1
+                                if silent_audio_streak >= 2:
+                                    silent_audio_streak = 0
+                                    _flush_turn()
+                        else:
+                            if (not self._suppress_audio) and self._on_audio_chunk:
+                                self._on_audio_chunk(aud)
+
                     if done:
-                        orig = "".join(in_parts).strip()
-                        trans = "".join(out_parts).strip()
-                        lang_final = detected_lang
-                        in_parts.clear()
-                        out_parts.clear()
-                        detected_lang = ""
-                        if (not self._suppress_audio) and self._on_audio_turn_end:
-                            self._on_audio_turn_end()
-                        if (trans or orig) and self._on_turn_complete:
-                            self._on_turn_complete(orig, trans, lang_final)
-                        completed_turns += 1
-                        if completed_turns >= self.MAX_TURNS_PER_SESSION:
-                            rotate_needed.set()
-                            self._in_queue.put_nowait(("rotate_check", b""))
+                        speaking_audio = False
+                        silent_audio_streak = 0
+                        _flush_turn()
 
             send_task = asyncio.create_task(sender())
             recv_task = asyncio.create_task(receiver())

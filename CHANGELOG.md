@@ -2,6 +2,13 @@
 
 所有日期均按 **Asia/Tokyo (UTC+9 / JST)** 记录。
 
+## [0.9.1] - 2027-01-01
+
+### Fixed
+- **深度适配 `gemini-4-live-translate` 持续流式同传与原声复刻**：
+  - 修复 `build_incoming_setup("gemini-4-live-translate", voice_name="replicate")` 未省略 `speechConfig` 的隐患（同时拦截 `voice_...` 定制 ID 传入 Live Translate），听队友与回队友两路均可原生启用说话人原声复刻。
+  - 在 `PersistentLiveSession` 接收端针对 `gemini-4-live-translate` 持续吐出静音填充帧且不发 `turnComplete` 的协议行为，新增轻量 PCM 静音帧裁剪与 500 ms 句末自动结算：确保译文字幕与实时日志每句即时刷新，且 `EchoGate` 与播放流及时释放不锁死。
+
 ## [0.9.0] - 2027-01-01
 
 ### Added
