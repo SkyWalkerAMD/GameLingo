@@ -41,7 +41,7 @@ GameLingo 是面向 Windows 的全游戏通用实时双向语音同传桌面工�
   - `AudioResampler`：跨 50 ms 分块保持 31 阶 Blackman-sinc 抗混叠滤波尾与连续相位（48 kHz → 16 kHz 采用精确 3:1 抽取，消除分块边界 20 Hz 咔哒声）；5.1 / 7.1 环绕声回环自动丢弃 LFE 低音炮通道（通道 3）并提高中置/左右声道权重，防止爆炸低频淹没队友语音。
   - `LoopbackFrameAssembler`：WASAPI 回环短读时保留半帧音频，仅在真正静音空闲（≥ 90 ms）时对尾帧补零并输出静音帧，消除句中偶发丢字。
   - `HighPassFilter`（85 Hz 二阶 Butterworth）+ 自适应底噪跟踪 `VoicePreProcessor`：听译回环增加 85 Hz 高通滤除爆炸/引擎底噪；麦克风 AGC 自适应跟踪环境底噪，词间停顿不再把风扇/呼吸声拉大到 4× 增益；`StreamingVadSegmenter` 在说话过程中保持 Silero VAD RNN 状态连续。
-  - `gemini-live-1` 听译与说译均使用 `temperature = 0.2` 与扩充后的中/日/英战术术语词表，降低嘈杂环境下的幻听与转述漂移。
+  - `gemini-live-1` 听译与说译均使用 `temperature = 0.2` 与扩充后的中/日/英双语战术术语词表（v0.16.0 起预配通用 + 战地系列 + 猎杀对决 + 瓦洛兰特 151 项双语映射，用户自定义词条排在最前，`MAX_GLOSSARY_PHRASES = 220` 不截断），降低嘈杂环境下的幻听与黑话直译错误。
 
 ## 线程安全音频引擎（`_PortAudioManager`）
 

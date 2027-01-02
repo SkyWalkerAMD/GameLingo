@@ -2,6 +2,24 @@
 
 所有日期均按 **Asia/Tokyo (UTC+9 / JST)** 记录。
 
+## [0.16.0] - 2027-01-02
+
+### Added
+- **预配战地系列 / 猎杀对决 / 瓦洛兰特三大游戏双语词包 + 自定义术语输入框**：
+  - `config.py` 新增 `GAME_TERM_PACKS`（`battlefield` 战地系列、`hunt` 猎杀对决、`valorant` 瓦洛兰特，默认全部勾选，无需切游戏下拉框），共 151 项中/英/日高信号报点与黑话映射（如 `IFV/步战车`、`spawn beacon/重生信标`、`defib/电击器`、`bounty/赏金`、`dark sight/暗视`、`necro/死灵`、`burn body/烧尸`、`Spike/爆能器`、`Operator/冥驹`、`dry peek/干拉`、`fake defuse/假拆`、`eco/经济局`、`save/保枪`、`retake/回防` 等）。
+  - 旧配置升级自动默认开启全部 3 个预配词包；手动取消勾选并保存后按用户选择持久化。
+  - 新增 `parse_custom_phrases()` / `format_custom_phrases()`，支持英文逗号、中文逗号、顿号、分号、换行分隔并自动去重；`effective_phrases()` 把用户自定义词条排在最前面（最高优先级）。
+  - `gemini_live_client.py` 将注入提示词的术语上限从 60 提升至 `MAX_GLOSSARY_PHRASES = 220`，确保全部预配词包与自定义词条完整注入、不被截断。
+  - **设置**页新增「游戏术语与自定义词表」卡片：展示 3 个预配词包复选框、实时生效计数、自定义术语输入框以及「应用词表」按钮（如当前正在同传，点击后自动保存并热重启会话立即生效）。
+
+### Verified
+- **三游戏黑话 48 kHz 实测**（即使 SAPI 语音把部分谐音读糊，模型仍凭双语词表准确还原）：
+  - 战地系列：`步战车 / B点压制 / 医疗兵拉我 / 重生信标` → `"The IFV is suppressing us at B, medic, pick me up, drop a spawn beacon."`
+  - 猎杀对决：`房区惊乌鸦 / 独狼开死灵 / 烧尸` → `"Crows at the compound. Watch out for solo necro, ... burn the body."`
+  - 瓦洛兰特：`A大架点 / 静步转B小下包 / 别干拉 / 经济局保枪` → `"There's a sniper holding an angle at A main. We're walking to rotate B short to plant. Don't dry peek, it's an eco round, save guns."`
+- **200% 高 DPI 界面截图核对**：`设置`页新卡片排版对齐清晰、无重叠裁切。
+- **单元测试 & 变异验证**：全部 51 项单元测试通过；3 项新变异验证（颠倒自定义词条优先级 / 破坏中文分隔符解析 / 退回 60 项截断上限）均按预期失败并恢复通过。
+
 ## [0.15.0] - 2027-01-02
 
 ### Fixed

@@ -62,6 +62,9 @@ LIVE_SERVER_SILENCE_MS = 400
 # Low temperature keeps speech recognition, translation, and Japanese/English verbatim relay
 # faithful and reduces hallucinations on noisy tactical voice chat.
 LIVE_TEMPERATURE = 0.2
+# Cap on glossary terms injected into systemInstruction (custom terms come first; covers
+# generic + Battlefield + Hunt: Showdown + Valorant packs without truncating).
+MAX_GLOSSARY_PHRASES = 220
 
 
 def _live1_realtime_input_config(silence_ms: int | None) -> dict[str, Any] | None:
@@ -80,8 +83,10 @@ def build_incoming_setup(
     """Build BidiGenerateContent setup payload for incoming teammate audio -> text subtitles."""
     glossary = ""
     if phrases:
-        sample = ", ".join(phrases[:60])
-        glossary = f" Keep or accurately translate these game terms: {sample}."
+        sample = ", ".join(phrases[:MAX_GLOSSARY_PHRASES])
+        glossary = (
+            f" Recognize and accurately map these game callouts & bilingual terms (EN/ZH): {sample}."
+        )
 
     if model == "gemini-4-live-translate":
         setup_in: dict[str, Any] = {
@@ -209,8 +214,10 @@ def build_outgoing_setup(
     """
     glossary = ""
     if phrases:
-        sample = ", ".join(phrases[:60])
-        glossary = f" Use accurate game terms when relevant: {sample}."
+        sample = ", ".join(phrases[:MAX_GLOSSARY_PHRASES])
+        glossary = (
+            f" Recognize and use these exact game callouts & bilingual term mappings (EN/ZH) when relevant: {sample}."
+        )
     auto_mode = source_mode != "zh_only"
     target_name = TARGET_LANG_NAMES.get(target_lang, target_lang)
 

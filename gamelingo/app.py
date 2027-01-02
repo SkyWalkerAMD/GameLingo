@@ -29,6 +29,7 @@ from .audio import (
     shutdown_audio_engine,
 )
 from .config import (
+    GAME_TERM_PACK_META,
     GEMINI_LIVE_VOICES,
     HOTKEY_SCOPES,
     LANG_SHORT_LABELS,
@@ -37,7 +38,9 @@ from .config import (
     SPEAK_SOURCE_MODES,
     TARGET_LANGUAGES,
     AppConfig,
+    format_custom_phrases,
     load_config,
+    parse_custom_phrases,
     save_config,
 )
 from .gcp_client import GcpApiError
@@ -408,6 +411,11 @@ class GameLingoApp:
         self.var_overlay_lock = tk.BooleanVar(value=self.cfg.overlay_click_through)
         self.var_overlay_orig = tk.BooleanVar(value=self.cfg.overlay_show_original)
         self.var_overlay_font = tk.IntVar(value=self.cfg.overlay_font_size)
+        self.var_glossary_packs: dict[str, tk.BooleanVar] = {
+            code: tk.BooleanVar(value=(code in self.cfg.glossary_packs))
+            for code, _label in GAME_TERM_PACK_META
+        }
+        self.var_custom_phrases = tk.StringVar(value=format_custom_phrases(self.cfg.custom_phrases))
         self.var_test_text = tk.StringVar(value="有一队敌人来了。")
         self.var_show_key = tk.BooleanVar(value=False)
 
@@ -741,6 +749,37 @@ class GameLingoApp:
         self.lbl_speak_route = ttk.Label(speak_card, text="", style="Muted.TLabel")
         self.lbl_speak_route.grid(row=9, column=0, columnspan=2, sticky="w", pady=(P(2), 0))
 
+        # Game glossary & custom terms
+        gloss_card = ttk.Labelframe(parent, text="游戏术语与自定义词表", padding=P(12))
+        gloss_card.pack(fill="x", pady=(0, gap))
+        row_packs = ttk.Frame(gloss_card, style="Card.TFrame")
+        row_packs.pack(fill="x")
+        ttk.Label(row_packs, text="预配词包", style="Card.TLabel").pack(side="left", padx=(0, P(10)))
+        for code, label in GAME_TERM_PACK_META:
+            ttk.Checkbutton(
+                row_packs,
+                text=label,
+                variable=self.var_glossary_packs[code],
+                command=self._refresh_glossary_count,
+            ).pack(side="left", padx=(0, P(14)))
+        self.lbl_glossary_count = ttk.Label(row_packs, text="", style="Auto.TLabel")
+        self.lbl_glossary_count.pack(side="right")
+
+        row_custom = ttk.Frame(gloss_card, style="Card.TFrame")
+        row_custom.pack(fill="x", pady=(P(8), 0))
+        ttk.Label(row_custom, text="自定义术语", style="Card.TLabel").pack(side="left", padx=(0, P(8)))
+        self.entry_custom_phrases = ttk.Entry(row_custom, textvariable=self.var_custom_phrases)
+        self.entry_custom_phrases.pack(side="left", fill="x", expand=True, padx=(0, P(8)))
+        self.entry_custom_phrases.bind("<KeyRelease>", lambda _e: self._refresh_glossary_count())
+        ttk.Button(row_custom, text="应用词表", command=self._apply_glossary_live).pack(side="right")
+
+        ttk.Label(
+            gloss_card,
+            text="逗号/顿号分隔地图点位、枪名或队友外号（如 A大, B小, 冥驹, 赏金）；自定义词条优先，点「应用词表」立即生效。",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(P(5), 0))
+        self._refresh_glossary_count()
+
         # Overlay & voice tests
         ov_card = ttk.Labelframe(parent, text="字幕浮窗与语音测试", padding=P(12))
         ov_card.pack(fill="x", pady=(0, gap))
@@ -931,6 +970,10 @@ class GameLingoApp:
         else:
             self.cfg.gemini_voice_label = ""
         self.cfg.preset_name = "通用 (Generic)"
+        self.cfg.glossary_packs = [
+            code for code, _label in GAME_TERM_PACK_META if self.var_glossary_packs[code].get()
+        ]
+        self.cfg.custom_phrases = parse_custom_phrases(self.var_custom_phrases.get())
         self.cfg.listen_target_lang = _label_to_code(TARGET_LANGUAGES, self.var_listen_tgt.get(), "zh-CN")
         if self.var_loopback.get().strip():
             self.cfg.loopback_device_name = self.var_loopback.get()
@@ -972,7 +1015,42 @@ class GameLingoApp:
     def _save_from_ui(self) -> None:
         cfg = self._collect_config()
         path = save_config(cfg)
+        self._refresh_glossary_count()
         self._log(f"配置已保存到 {path.name}。")
+
+    def _refresh_glossary_count(self) -> None:
+        if not hasattr(self, "lbl_glossary_count"):
+            return
+        packs = [code for code, _label in GAME_TERM_PACK_META if self.var_glossary_packs[code].get()]
+        custom = parse_custom_phrases(self.var_custom_phrases.get())
+        preview = AppConfig(glossary_packs=packs, custom_phrases=custom)
+        total = len(preview.effective_phrases())
+        self.lbl_glossary_count.configure(
+            text=f"已生效 {total} 项（通用 + {len(packs)} 词包 + {len(custom)} 自定义）"
+        )
+
+    def _apply_glossary_live(self) -> None:
+        cfg = self._collect_config()
+        save_config(cfg)
+        self._refresh_glossary_count()
+        total = len(cfg.effective_phrases())
+        restarted = False
+        if self._listening:
+            self._stop_listen()
+            self._start_listen()
+            restarted = True
+        if self._speaking_armed or self._speaking_active:
+            was_active = self._speaking_active
+            self._stop_speak()
+            self._start_speak()
+            if cfg.ptt_mode == "toggle" and not was_active:
+                self._set_toggle_mic_active(False, beep=False)
+            restarted = True
+        if restarted:
+            self._update_status_badge()
+            self._log(f"[词表] 已应用 {total} 项术语并热重启当前会话。")
+        else:
+            self._log(f"[词表] 已保存 {total} 项术语（下次开启同传自动生效）。")
 
     def _sync_vad_scales(self) -> None:
         neural_on = bool(self.var_neural_vad.get() and self._neural_vad_ready)

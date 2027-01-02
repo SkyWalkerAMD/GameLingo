@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -13,49 +14,199 @@ CONFIG_FILENAME = "config.local.json"
 
 GAME_PRESETS: dict[str, list[str]] = {
     "通用 (Generic)": [
-        "push",
-        "rotate",
-        "flank",
-        "revive",
-        "heal",
-        "ammo",
-        "cover me",
-        "fall back",
-        "on me",
-        "behind you",
-        "enemy spotted",
-        "low HP",
-        "one shot",
-        "reload",
-        "extract",
-        "bounty",
-        "sniper",
-        "shotgun",
-        "smoke",
-        "flash",
-        "nade",
-        "peek",
-        "hold",
-        "rush",
-        "ping",
-        "knocked",
-        "downed",
-        "loot",
-        "boss",
-        "拉我",
-        "残血",
-        "倒了",
-        "封烟",
-        "撤离",
-        "架枪",
-        "补枪",
-        "包抄",
+        "push/压上",
+        "rotate/转点",
+        "flank/包抄",
+        "revive/拉我",
+        "heal/打药",
+        "ammo/子弹",
+        "cover me/架枪",
+        "trade/补枪",
+        "fall back/撤退",
+        "on me/在我这",
+        "behind you/身后",
+        "enemy spotted/发现敌人",
+        "low HP/残血",
+        "one shot/一丝血",
+        "knocked/倒了",
+        "reload/换弹",
+        "smoke/封烟",
+        "flash/闪光",
+        "nade/雷",
+        "peek/探头",
+        "hold angle/架点",
+        "rush/冲",
+        "ping/标点",
+        "sniper/狙",
+        "shotgun/喷子",
         "突っ込む",
         "回復",
         "起こして",
         "ロー",
+        "カバー",
     ],
 }
+
+# Pre-configured game term packs (all enabled by default; bilingual pairs help both ASR and slang translation).
+GAME_TERM_PACK_META: list[tuple[str, str]] = [
+    ("battlefield", "战地系列"),
+    ("hunt", "猎杀对决"),
+    ("valorant", "瓦洛兰特"),
+]
+
+DEFAULT_GLOSSARY_PACKS: tuple[str, ...] = tuple(code for code, _ in GAME_TERM_PACK_META)
+
+GAME_TERM_PACKS: dict[str, list[str]] = {
+    "battlefield": [
+        "objective/据点",
+        "capture/占点",
+        "losing objective/掉点",
+        "sector/防区",
+        "defib/电击器",
+        "medic/医疗兵",
+        "medkit/医疗箱",
+        "ammo crate/弹药箱",
+        "spawn beacon/重生信标",
+        "tank/坦克",
+        "IFV/步战车",
+        "chopper/武直",
+        "transport heli/运输直升机",
+        "jet/战机",
+        "AA/防空",
+        "anti-vehicle/反载具",
+        "RPG",
+        "C5",
+        "spot/标记",
+        "suppress/压制",
+        "squad wipe/灭队",
+        "redeploy/重新部署",
+        "breakthrough/突破",
+        "conquest/征服",
+        "拠点",
+        "蘇生",
+        "戦車",
+        "ヘリ",
+        "ビーコン",
+    ],
+    "hunt": [
+        "bounty/赏金",
+        "clue/线索",
+        "banish/放逐",
+        "boss lair/Boss房",
+        "compound/房区",
+        "dark sight/暗视",
+        "extract/撤离点",
+        "hunter/猎人",
+        "solo/独狼",
+        "necro/死灵",
+        "burn body/烧尸",
+        "choke bomb/窒息弹",
+        "concertina/铁丝网",
+        "vitality shot/大针",
+        "bleeding/流血",
+        "poison/中毒",
+        "on fire/着火",
+        "trap/陷阱",
+        "crows/惊乌鸦",
+        "sound trap/触发警报",
+        "wallbang/穿墙",
+        "red skull/红骷髅",
+        "Butcher/屠夫",
+        "Spider/蜘蛛",
+        "Assassin/刺客",
+        "Scrapbeak/废品喙",
+        "Rotjaw/大鳄鱼",
+        "Hive/蜂巢",
+        "Immolator/自燃怪",
+        "Meathead/肉山",
+        "Mosin",
+        "Uppercut",
+        "Dolch",
+        "Romero",
+        "バウンティ",
+        "手がかり",
+        "脱出",
+        "ネクロ",
+        "チョーク",
+        "カラス",
+    ],
+    "valorant": [
+        "Spike/爆能器",
+        "plant/下包",
+        "defuse/拆包",
+        "fake defuse/假拆",
+        "half/拆一半",
+        "site/包点",
+        "A main/A大",
+        "B main/B大",
+        "A short/A小",
+        "B short/B小",
+        "mid/中路",
+        "heaven/二楼",
+        "hell/二楼下",
+        "CT/警家",
+        "spawn/出生点",
+        "walk/静步",
+        "dry peek/干拉",
+        "lurk/单摸",
+        "retake/回防",
+        "eco/经济局",
+        "force buy/强起",
+        "save/保枪",
+        "ult/大招",
+        "clutch/残局",
+        "ace/五杀",
+        "Operator/冥驹",
+        "Vandal/狂徒",
+        "Phantom/幻影",
+        "Sheriff/正义",
+        "Ghost/鬼魅",
+        "Marshal/飞将",
+        "Outlaw/莽侠",
+        "Odin/奥丁",
+        "Jett/捷风",
+        "Reyna/芮娜",
+        "Omen/幽影",
+        "Clove/暮蝶",
+        "Sova/猎枭",
+        "Sage/贤者",
+        "Cypher/零",
+        "Killjoy/奇乐",
+        "Iso/壹决",
+        "スパイク",
+        "設置",
+        "解除",
+        "ウルト",
+        "オペ",
+        "エコ",
+        "リテイク",
+        "ラーク",
+        "ヘヴン",
+        "ミッド",
+    ],
+}
+
+_PHRASE_SPLIT_RE = re.compile(r"[,，;；、\r\n]+")
+
+
+def parse_custom_phrases(raw: str) -> list[str]:
+    """Split user-entered glossary text (comma/Chinese-comma/semicolon/newline) into deduplicated terms."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for part in _PHRASE_SPLIT_RE.split(raw or ""):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(cleaned)
+    return out
+
+
+def format_custom_phrases(phrases: list[str]) -> str:
+    """Render custom glossary list as a clean comma-separated string for the UI input."""
+    return ", ".join(p.strip() for p in (phrases or []) if p and p.strip())
 
 LISTEN_LANGUAGES: list[tuple[str, str]] = [
     ("自动检测 · 1+3 推荐 (主英 + 日/韩/俄)", "auto:asia"),
@@ -190,6 +341,7 @@ class AppConfig:
     )
     stt_model: str = "default"
     preset_name: str = "通用 (Generic)"
+    glossary_packs: list[str] = field(default_factory=lambda: list(DEFAULT_GLOSSARY_PACKS))
     custom_phrases: list[str] = field(default_factory=list)
 
     # Incoming: teammate voice -> Chinese speech + subtitle overlay
@@ -245,11 +397,14 @@ class AppConfig:
         return self.gemini_api_key.strip() or env_key
 
     def effective_phrases(self) -> list[str]:
-        """Merge generic game phrases with custom user phrases (deduplicated)."""
-        base = GAME_PRESETS.get("通用 (Generic)", [])
+        """Merge user custom terms (highest priority), generic terms, and enabled game packs."""
+        items: list[str] = list(self.custom_phrases)
+        items.extend(GAME_PRESETS.get("通用 (Generic)", []))
+        for code in self.glossary_packs:
+            items.extend(GAME_TERM_PACKS.get(code, []))
         seen: set[str] = set()
         merged: list[str] = []
-        for item in list(base) + list(self.custom_phrases):
+        for item in items:
             cleaned = item.strip()
             if not cleaned:
                 continue
@@ -280,6 +435,14 @@ def load_config(path: Path | None = None) -> AppConfig:
     if str(cfg.gemini_voice_name).strip().lower() == "replicate":
         cfg.gemini_voice_name = "Achird"
         cfg.gemini_voice_label = ""
+    # Normalize glossary_packs to known pack codes (preserving [] if the user unchecked all)
+    if isinstance(cfg.glossary_packs, list):
+        valid_packs = set(GAME_TERM_PACKS)
+        cfg.glossary_packs = [p for p in cfg.glossary_packs if isinstance(p, str) and p in valid_packs]
+    else:
+        cfg.glossary_packs = list(DEFAULT_GLOSSARY_PACKS)
+    if not isinstance(cfg.custom_phrases, list):
+        cfg.custom_phrases = []
     return cfg
 
 

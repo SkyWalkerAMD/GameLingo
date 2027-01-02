@@ -38,12 +38,15 @@ from gamelingo.audio import (
 )
 from gamelingo.config import (
     AUTO_DETECT_GROUPS,
+    DEFAULT_GLOSSARY_PACKS,
     HOTKEY_SCOPES,
     LISTEN_LANGUAGES,
     PTT_KEYS,
     SPEAK_MODES,
     AppConfig,
+    format_custom_phrases,
     load_config,
+    parse_custom_phrases,
     save_config,
 )
 from gamelingo.gcp_client import (
@@ -112,10 +115,45 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(loaded.ptt_key, "MOUSE4")
             self.assertEqual(loaded.overlay_font_size, 18)
             phrases = loaded.effective_phrases()
-            self.assertIn("push", phrases)
+            self.assertEqual(phrases[0], "Push")
             self.assertIn("extract now", phrases)
-            # Deduplicated case-insensitively
+            # Deduplicated case-insensitively (custom phrase wins over duplicate custom entry)
             self.assertEqual(sum(1 for p in phrases if p.lower() == "push"), 1)
+
+    def test_glossary_packs_defaults_and_custom_priority(self) -> None:
+        cfg = AppConfig(custom_phrases=["车库", "A大"])
+        self.assertEqual(cfg.glossary_packs, list(DEFAULT_GLOSSARY_PACKS))
+        phrases = cfg.effective_phrases()
+        self.assertEqual(phrases[:2], ["车库", "A大"])
+        self.assertIn("defib/电击器", phrases)
+        self.assertIn("bounty/赏金", phrases)
+        self.assertIn("Operator/冥驹", phrases)
+        self.assertIn("Spike/爆能器", phrases)
+
+        val_only = AppConfig(glossary_packs=["valorant"])
+        val_phrases = val_only.effective_phrases()
+        self.assertIn("Operator/冥驹", val_phrases)
+        self.assertNotIn("defib/电击器", val_phrases)
+        self.assertNotIn("bounty/赏金", val_phrases)
+
+        # Persisting an explicit empty pack list must stay empty after reload
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.local.json"
+            save_config(AppConfig(glossary_packs=[], custom_phrases=["中路"]), path)
+            reloaded = load_config(path)
+            self.assertEqual(reloaded.glossary_packs, [])
+            self.assertEqual(reloaded.custom_phrases, ["中路"])
+
+            # Legacy config without glossary_packs gets all 3 pre-configured packs automatically
+            legacy = Path(tmp) / "legacy.json"
+            legacy.write_text('{"ptt_key": "MOUSE5"}', encoding="utf-8")
+            loaded_legacy = load_config(legacy)
+            self.assertEqual(loaded_legacy.glossary_packs, list(DEFAULT_GLOSSARY_PACKS))
+
+    def test_parse_and_format_custom_phrases(self) -> None:
+        parsed = parse_custom_phrases("A大, B小，车库、中路; 冥驹；a大\n老王 ")
+        self.assertEqual(parsed, ["A大", "B小", "车库", "中路", "冥驹", "老王"])
+        self.assertEqual(format_custom_phrases(parsed), "A大, B小, 车库, 中路, 冥驹, 老王")
 
     def test_load_ignores_unknown_keys(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -668,9 +706,15 @@ class TestGeminiLiveClient(unittest.TestCase):
         lt_in = build_incoming_setup("gemini-4-live-translate", target_lang="zh-CN")
         self.assertNotIn("realtimeInputConfig", lt_out["setup"])
         self.assertNotIn("realtimeInputConfig", lt_in["setup"])
-        phrases = AppConfig().effective_phrases()
-        self.assertIn("残血", phrases)
+        phrases = AppConfig(custom_phrases=["车库点位"]).effective_phrases()
+        self.assertIn("low HP/残血", phrases)
         self.assertIn("突っ込む", phrases)
+        out_full = build_outgoing_setup("gemini-live-1", target_lang="en", voice_name="Achird", phrases=phrases)
+        inc_full = build_incoming_setup("gemini-live-1", target_lang="zh-CN", phrases=phrases)
+        for msg in (out_full, inc_full):
+            sys_txt = msg["setup"]["systemInstruction"]["parts"][0]["text"]
+            for term in ("车库点位", "defib/电击器", "bounty/赏金", "Operator/冥驹", "スパイク"):
+                self.assertIn(term, sys_txt)
 
     def test_warm_standby_reconnects_quietly_without_waiting_for_speech(self) -> None:
         calls: list[bool] = []
