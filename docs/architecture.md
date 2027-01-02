@@ -35,6 +35,7 @@ GameLingo 是面向 Windows 的全游戏通用实时双向语音同传桌面工�
 - **热待机（v0.13.0 起）**：连续 100 秒无语音时，先关闭空闲连接（避开服务端 120 秒空闲断连 `1008`），再立刻静默建好一条新连接，下一句话不用再付约 2 秒的握手 + `setup` 时间；空闲连接不发送音频，不消耗 token。
 - **服务端断句（v0.13.0 起）**：`gemini-live-1` 的 `setup` 带 `realtimeInputConfig.automaticActivityDetection.silenceDurationMs = 400`（常量 `LIVE_SERVER_SILENCE_MS`，听译与说译都用）。默认服务端断句是「说完 → 首个译音」延迟的主要来源；实测 400 ms 不比默认更容易把一句话切成两段。手动 VAD（`activityStart`/`activityEnd`）实测反而慢约 300 ms，未采用。Live Translate 分支不加此配置。
 - **自动会话轮换**：累计完成 12 轮对话或收到服务端 `GoAway` 信号时，在句间无缝轮换新会话，防止长对话上下文膨胀拉高输入 token 账单。
+- **流式字幕（v0.14.0 起，仅听译）**：`PersistentLiveListenSession(on_partial=...)` 每收到一段 `inputTranscription` / `outputTranscription` 就回调一次「到目前为止的原文、译文」，整句结束（`_flush_turn`）时先回调一次空串清掉流式行，再回调 `on_turn_complete`。UI 线程 `_poll_ui_queue` 每 25 ms 只取最新一条流式更新（`subtitle_live`），`SubtitleOverlay.set_live_entry()` 只改已有 Label 的文字、不重建整个浮窗；`push_entry()` 写入正式字幕时替换流式行；流式行 10 秒没有更新会自动移除（断线兜底）。
 
 ## 线程安全音频引擎（`_PortAudioManager`）
 

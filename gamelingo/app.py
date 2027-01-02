@@ -1246,6 +1246,7 @@ class GameLingoApp:
             on_audio_chunk=self.listen_player.enqueue_chunk,
             on_audio_turn_end=self.listen_player.end_turn,
             on_turn_complete=self._on_live_listen_turn_complete,
+            on_partial=self._on_live_listen_partial,
             on_status=lambda s: self._ui_queue.put(("log", f"[听译长连接] {s}")),
             on_error=lambda e: self._ui_queue.put(("log", f"[听译错误] {e}")),
         )
@@ -1438,6 +1439,11 @@ class GameLingoApp:
         self.overlay.set_status(f"GameLingo · {text}", color)
         self._refresh_status_cards()
 
+    def _on_live_listen_partial(self, orig: str, trans: str) -> None:
+        if self._shutting_down:
+            return
+        self._ui_queue.put(("subtitle_live", ("in", orig, trans, "")))
+
     def _on_live_listen_turn_complete(self, orig: str, trans: str, detected_lang: str) -> None:
         if self._shutting_down or not trans:
             return
@@ -1563,12 +1569,17 @@ class GameLingoApp:
     def _poll_ui_queue(self) -> None:
         if self._shutting_down:
             return
+        # Streaming subtitle updates can arrive many times per poll; only the newest one matters.
+        live_sub: tuple | None = None
         try:
             while True:
                 kind, payload = self._ui_queue.get_nowait()
                 if kind == "log":
                     self._log(str(payload))
+                elif kind == "subtitle_live":
+                    live_sub = payload  # type: ignore[assignment]
                 elif kind == "subtitle":
+                    live_sub = None
                     items = payload  # type: ignore[misc]
                     if len(items) == 4:
                         direction, orig, trans, lang_tag = items
@@ -1603,6 +1614,8 @@ class GameLingoApp:
                         self._log("[按键检测] 4 秒内未检测到按键（如侧键被鼠标驱动映射为宏，建议用 T / Y 或自由麦）。")
         except queue.Empty:
             pass
+        if live_sub is not None:
+            self.overlay.set_live_entry(*live_sub)
         self.root.after(25, self._poll_ui_queue)
 
     def _on_close(self) -> None:

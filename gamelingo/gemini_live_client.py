@@ -679,6 +679,7 @@ class PersistentLiveListenSession:
         on_audio_chunk: Callable[[bytes], None] | None = None,
         on_audio_turn_end: Callable[[], None] | None = None,
         on_turn_complete: Callable[[str, str, str], None] | None = None,
+        on_partial: Callable[[str, str], None] | None = None,
         on_status: Callable[[str], None] | None = None,
         on_error: Callable[[str], None] | None = None,
     ) -> None:
@@ -693,6 +694,9 @@ class PersistentLiveListenSession:
         self._on_audio_chunk = on_audio_chunk
         self._on_audio_turn_end = on_audio_turn_end
         self._on_turn_complete = on_turn_complete
+        # Streaming subtitles: called with (original so far, translation so far) as transcription
+        # pieces arrive, and once with ("", "") when the turn is flushed.
+        self._on_partial = on_partial
         self._on_status = on_status
         self._on_error = on_error
 
@@ -954,9 +958,13 @@ class PersistentLiveListenSession:
                 is_continuous_translate = self._model == "gemini-4-live-translate"
                 speaking_audio = False
                 silent_audio_streak = 0
+                partial_shown = False
 
                 def _flush_turn() -> None:
-                    nonlocal detected_lang, completed_turns
+                    nonlocal detected_lang, completed_turns, partial_shown
+                    if partial_shown and self._on_partial:
+                        self._on_partial("", "")
+                    partial_shown = False
                     orig = "".join(in_parts).strip()
                     trans = "".join(out_parts).strip()
                     lang_final = detected_lang
@@ -987,6 +995,9 @@ class PersistentLiveListenSession:
                         silent_audio_streak = 0
                     if lang and not detected_lang:
                         detected_lang = lang
+                    if (in_t or out_t) and self._on_partial:
+                        partial_shown = True
+                        self._on_partial("".join(in_parts).strip(), "".join(out_parts).strip())
 
                     if aud:
                         if is_continuous_translate:

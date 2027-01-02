@@ -601,6 +601,72 @@ class TestGeminiLiveClient(unittest.TestCase):
         self.assertEqual(calls, [False, True])
         self.assertFalse(any("待机" in t for t in statuses))
 
+    def test_streaming_partials_grow_then_clear_before_final(self) -> None:
+        import json as _json
+
+        def sc(**kw):
+            return _json.dumps({"serverContent": kw})
+
+        script = [
+            sc(inputTranscription={"text": "Enemy "}),
+            sc(inputTranscription={"text": "on the left"}),
+            sc(outputTranscription={"text": "敌人"}),
+            sc(outputTranscription={"text": "在左边"}),
+            sc(turnComplete=True),
+        ]
+
+        class _FakeWs:
+            async def send(self, _msg):
+                return None
+
+            async def recv(self):
+                return _json.dumps({"setupComplete": {}})
+
+            async def close(self):
+                return None
+
+            def __aiter__(self):
+                async def gen():
+                    for m in script:
+                        yield m
+                return gen()
+
+        class _FakeConnect:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return _FakeWs()
+
+            async def __aexit__(self, *exc):
+                return False
+
+        events: list[tuple] = []
+        s = PersistentLiveListenSession(
+            api_key="k",
+            direction="incoming",
+            on_partial=lambda o, t: events.append(("partial", o, t)),
+            on_turn_complete=lambda o, t, lg: events.append(("final", o, t)),
+        )
+
+        async def _run() -> None:
+            s._in_queue = asyncio.Queue()
+            with patch("gamelingo.gemini_live_client.websockets.connect", _FakeConnect):
+                await asyncio.wait_for(s._run_one_connection([], quiet=True), timeout=3.0)
+
+        asyncio.run(_run())
+        self.assertEqual(
+            events,
+            [
+                ("partial", "Enemy", ""),
+                ("partial", "Enemy on the left", ""),
+                ("partial", "Enemy on the left", "敌人"),
+                ("partial", "Enemy on the left", "敌人在左边"),
+                ("partial", "", ""),
+                ("final", "Enemy on the left", "敌人在左边"),
+            ],
+        )
+
     def test_parse_server_content_drops_tiny_zero_pcm(self) -> None:
         zero_b64 = base64.b64encode(b"\x00\x00\x00\x00").decode("ascii")
         pcm_raw = b"\x10\x20\x30\x40\x50\x60"
@@ -637,6 +703,39 @@ class TestGeminiLiveClient(unittest.TestCase):
         self.assertNotIn(secret, msg_cap)
         self.assertIn("Spend cap", msg_cap)
         self.assertNotIn("没有调用 Gemini API 的权限", msg_cap)
+
+
+class TestOverlayStreaming(unittest.TestCase):
+    def test_live_line_updates_in_place_and_final_replaces_it(self) -> None:
+        import tkinter as tk
+
+        from gamelingo.overlay import SubtitleOverlay
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:  # no display
+            self.skipTest(str(exc))
+        root.withdraw()
+        try:
+            ov = SubtitleOverlay(root, show_original=True)
+            ov.set_live_entry("in", "Enemy on", "")
+            lbl = ov._live_main_lbl
+            self.assertIsNotNone(lbl)
+            self.assertEqual(lbl.cget("text"), "[听] …")
+            ov.set_live_entry("in", "Enemy on the left", "敌人在")
+            self.assertIs(ov._live_main_lbl, lbl)  # fast path: same widget, new text
+            self.assertEqual(lbl.cget("text"), "[听] 敌人在 …")
+            self.assertEqual(ov._live_orig_lbl.cget("text"), "    Enemy on the left")
+            ov.push_entry("in", "Enemy on the left", "敌人在左边", "EN")
+            self.assertIsNone(ov._live)
+            self.assertIsNone(ov._live_main_lbl)
+            self.assertEqual(len(ov._entries), 1)
+            ov.set_live_entry("in", "Push", "")
+            ov.set_live_entry("in", "", "")
+            self.assertIsNone(ov._live)
+            ov.destroy()
+        finally:
+            root.destroy()
 
 
 class TestSpeakSourceAutoDetect(unittest.TestCase):

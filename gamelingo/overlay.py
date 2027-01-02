@@ -50,6 +50,10 @@ class SubtitleOverlay:
         self._on_position_change = on_position_change
 
         self._entries: list[SubtitleEntry] = []
+        # Streaming (not yet final) line shown below the finished ones; replaced by push_entry().
+        self._live: SubtitleEntry | None = None
+        self._live_main_lbl: tk.Label | None = None
+        self._live_orig_lbl: tk.Label | None = None
         self._drag_offset = (0, 0)
         self._status_text = "GameLingo 待机"
         self._status_color = "#7dd3fc"
@@ -175,6 +179,7 @@ class SubtitleOverlay:
         self._status_label.configure(text=text, fg=color)
 
     def push_entry(self, direction: str, original: str, translated: str, lang_tag: str = "") -> None:
+        self._live = None
         self._entries.append(
             SubtitleEntry(
                 direction=direction,
@@ -188,8 +193,56 @@ class SubtitleOverlay:
             self._entries = self._entries[-self._max_lines :]
         self._render()
 
+    LIVE_STALE_S = 10.0
+
+    @staticmethod
+    def _entry_tag(entry: SubtitleEntry) -> str:
+        if entry.direction == "in":
+            return f"[听·{entry.lang_tag}]" if entry.lang_tag else "[听]"
+        return "[说]"
+
+    @classmethod
+    def live_main_text(cls, entry: SubtitleEntry) -> str:
+        """Text of the streaming line: translation so far with a cursor, or an ellipsis before it starts."""
+        tag = cls._entry_tag(entry)
+        return f"{tag} {entry.translated} …" if entry.translated else f"{tag} …"
+
+    def set_live_entry(self, direction: str, original: str, translated: str, lang_tag: str = "") -> None:
+        """Show or update the streaming line; empty original and translation removes it."""
+        original = (original or "").strip()
+        translated = (translated or "").strip()
+        if not original and not translated:
+            if self._live is not None:
+                self._live = None
+                self._render()
+            return
+        had_live = self._live is not None
+        self._live = SubtitleEntry(
+            direction=direction,
+            original=original,
+            translated=translated,
+            timestamp=time.monotonic(),
+            lang_tag=(lang_tag or "").strip().upper(),
+        )
+        want_orig = bool(self._show_original and original)
+        main_lbl, orig_lbl = self._live_main_lbl, self._live_orig_lbl
+        if (
+            had_live
+            and main_lbl is not None
+            and main_lbl.winfo_exists()
+            and (orig_lbl is not None) == want_orig
+        ):
+            # Fast path: only retext the existing labels instead of rebuilding the whole body.
+            main_lbl.configure(text=self.live_main_text(self._live))
+            if orig_lbl is not None:
+                orig_lbl.configure(text=f"    {original}")
+            self._fit_height()
+            return
+        self._render()
+
     def clear(self) -> None:
         self._entries.clear()
+        self._live = None
         self._render()
 
     def _start_drag(self, event: tk.Event) -> None:
@@ -212,8 +265,10 @@ class SubtitleOverlay:
     def _render(self) -> None:
         for child in self._body.winfo_children():
             child.destroy()
+        self._live_main_lbl = None
+        self._live_orig_lbl = None
 
-        if not self._entries:
+        if not self._entries and self._live is None:
             lbl = tk.Label(
                 self._body,
                 text="等待游戏语音或按键说话...",
@@ -224,13 +279,12 @@ class SubtitleOverlay:
             )
             lbl.pack(fill="x", pady=4)
         else:
-            for entry in self._entries[-self._max_lines :]:
+            n_final = self._max_lines - (1 if self._live is not None else 0)
+            shown = self._entries[-n_final:] if n_final > 0 else []
+            for entry in shown:
                 row = tk.Frame(self._body, bg="#0f172a")
                 row.pack(fill="x", pady=2)
-                if entry.direction == "in":
-                    tag = f"[听·{entry.lang_tag}]" if entry.lang_tag else "[听]"
-                else:
-                    tag = "[说]"
+                tag = self._entry_tag(entry)
                 main_color = "#f8fafc" if entry.direction == "in" else "#bbf7d0"
 
                 tk.Label(
@@ -256,18 +310,56 @@ class SubtitleOverlay:
                         wraplength=max(int(420 * self._scale), self.win.winfo_width() - int(56 * self._scale)),
                     ).pack(fill="x")
 
+            if self._live is not None:
+                live = self._live
+                row = tk.Frame(self._body, bg="#0f172a")
+                row.pack(fill="x", pady=2)
+                self._live_main_lbl = tk.Label(
+                    row,
+                    text=self.live_main_text(live),
+                    font=("Microsoft YaHei UI", self._font_size, "bold"),
+                    fg="#cbd5e1" if live.direction == "in" else "#86efac",
+                    bg="#0f172a",
+                    anchor="w",
+                    justify="left",
+                    wraplength=max(int(420 * self._scale), self.win.winfo_width() - int(40 * self._scale)),
+                )
+                self._live_main_lbl.pack(fill="x")
+                if self._show_original and live.original:
+                    self._live_orig_lbl = tk.Label(
+                        row,
+                        text=f"    {live.original}",
+                        font=("Segoe UI", max(9, self._font_size - 4)),
+                        fg="#94a3b8",
+                        bg="#0f172a",
+                        anchor="w",
+                        justify="left",
+                        wraplength=max(int(420 * self._scale), self.win.winfo_width() - int(56 * self._scale)),
+                    )
+                    self._live_orig_lbl.pack(fill="x")
+
+        self._fit_height()
+
+    def _fit_height(self) -> None:
         self.win.update_idletasks()
         needed_h = max(int(92 * self._scale), self._outer.winfo_reqheight() + 4)
         w = max(self._min_w, self.win.winfo_width())
         self.win.geometry(f"{w}x{needed_h}+{self.win.winfo_x()}+{self.win.winfo_y()}")
 
     def _tick_cleanup(self) -> None:
+        now = time.monotonic()
+        changed = False
+        if self._live is not None and (now - self._live.timestamp) >= self.LIVE_STALE_S:
+            # Safety net if the turn never completed (e.g. the connection dropped mid-sentence).
+            self._live = None
+            changed = True
         if self._auto_clear_s > 0 and self._entries:
-            now = time.monotonic()
             before = len(self._entries)
             self._entries = [e for e in self._entries if (now - e.timestamp) < self._auto_clear_s]
             if len(self._entries) != before:
-                self._render()
+                changed = True
+        if changed:
+            self._render()
         if self.win.winfo_exists():
             self.win.after(1000, self._tick_cleanup)
 
