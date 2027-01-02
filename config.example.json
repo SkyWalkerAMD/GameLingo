@@ -22,6 +22,7 @@
   "max_utterance_s": 15.0,
   "min_speech_ms": 250,
   "speak_source_lang": "cmn-Hans-CN",
+  "speak_source_mode": "auto_zh_ja_en",
   "speak_target_lang": "en",
   "mic_device_name": "",
   "tts_output_device_name": "",

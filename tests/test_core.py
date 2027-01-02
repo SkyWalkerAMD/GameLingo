@@ -54,6 +54,7 @@ from gamelingo.gemini_live_client import (
     GeminiLiveClient,
     build_incoming_setup,
     build_outgoing_setup,
+    guess_lang_from_text,
     parse_server_content,
 )
 from gamelingo.hotkey import format_vk_name, resolve_vk_code
@@ -589,6 +590,37 @@ class TestGeminiLiveClient(unittest.TestCase):
         self.assertNotIn(secret, msg_cap)
         self.assertIn("Spend cap", msg_cap)
         self.assertNotIn("没有调用 Gemini API 的权限", msg_cap)
+
+
+class TestSpeakSourceAutoDetect(unittest.TestCase):
+    def test_guess_lang_from_text(self) -> None:
+        self.assertEqual(guess_lang_from_text("左边有两个人，帮我看一下。"), "zh")
+        self.assertEqual(guess_lang_from_text("ちょっと待って、弾が切れた。"), "ja")  # kana wins over kanji
+        self.assertEqual(guess_lang_from_text("右の建物に敵がいるよ"), "ja")
+        self.assertEqual(guess_lang_from_text("Can you hear me?"), "en")
+        self.assertEqual(guess_lang_from_text("？！..."), "")
+
+    def test_outgoing_auto_mode_relays_japanese_and_english(self) -> None:
+        msg = build_outgoing_setup("gemini-live-1", target_lang="en", voice_name="Achird")
+        text = msg["setup"]["systemInstruction"]["parts"][0]["text"]
+        self.assertIn("Mandarin Chinese, Japanese, or English", text)
+        self.assertIn("translate it into natural, casual, human-sounding spoken English", text)
+        self.assertIn("Japanese: do NOT translate", text)
+        self.assertIn("English: do NOT translate", text)
+        self.assertIn("never answer it", text)
+        msg_ja = build_outgoing_setup("gemini-live-1", target_lang="ja", voice_name="Achird")
+        self.assertIn("spoken Japanese", msg_ja["setup"]["systemInstruction"]["parts"][0]["text"])
+
+    def test_outgoing_zh_only_mode_keeps_mandarin_lock(self) -> None:
+        msg = build_outgoing_setup("gemini-live-1", target_lang="en", voice_name="Achird", source_mode="zh_only")
+        text = msg["setup"]["systemInstruction"]["parts"][0]["text"]
+        self.assertIn("Always treat the player's input speech as Mandarin Chinese", text)
+        self.assertNotIn("Japanese: do NOT translate", text)
+        lt_auto = build_outgoing_setup("gemini-4-live-translate", target_lang="en", voice_name="replicate")
+        self.assertTrue(lt_auto["setup"]["generationConfig"]["translationConfig"]["echoTargetLanguage"])
+        lt_zh = build_outgoing_setup("gemini-4-live-translate", target_lang="en", voice_name="replicate", source_mode="zh_only")
+        self.assertFalse(lt_zh["setup"]["generationConfig"]["translationConfig"]["echoTargetLanguage"])
+        self.assertEqual(AppConfig().speak_source_mode, "auto_zh_ja_en")
 
 
 class TestUiScale(unittest.TestCase):

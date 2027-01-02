@@ -99,6 +99,12 @@ HOTKEY_SCOPES: list[tuple[str, str]] = [
     ("控制全部语音 (听译+回队友)", "all_voice"),
 ]
 
+# Which languages the player speaks into the mic on the outgoing (回队友) path.
+SPEAK_SOURCE_MODES: list[tuple[str, str]] = [
+    ("自动识别：中文翻译 · 日/英原样转述", "auto_zh_ja_en"),
+    ("只说中文：全部翻译", "zh_only"),
+]
+
 PTT_KEYS: list[str] = [
     "T",
     "Y",
@@ -179,6 +185,7 @@ class AppConfig:
 
     # Outgoing: user mic (Open Mic or PTT) -> translated speech -> virtual mic
     speak_source_lang: str = "cmn-Hans-CN"
+    speak_source_mode: str = "auto_zh_ja_en"  # "auto_zh_ja_en" or "zh_only"
     speak_target_lang: str = "en"
     mic_device_name: str = ""
     tts_output_device_name: str = ""

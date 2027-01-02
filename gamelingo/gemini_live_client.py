@@ -137,32 +137,82 @@ def build_incoming_setup(
     }
 
 
+TARGET_LANG_NAMES: dict[str, str] = {
+    "en": "English",
+    "ja": "Japanese",
+    "zh-CN": "Simplified Chinese",
+    "zh-TW": "Traditional Chinese",
+}
+
+
+def guess_lang_from_text(text: str) -> str:
+    """Guess 'ja' / 'zh' / 'en' from a transcript by script (kana wins over hanzi).
+
+    gemini-live-1 does not report the detected input language, so the outgoing log tags
+    rely on this. Returns '' when the text has no letters to judge from.
+    """
+    kana = cjk = latin = 0
+    for ch in text or "":
+        o = ord(ch)
+        if 0x3040 <= o <= 0x30FF or 0x31F0 <= o <= 0x31FF or 0xFF66 <= o <= 0xFF9D:
+            kana += 1
+        elif 0x4E00 <= o <= 0x9FFF or 0x3400 <= o <= 0x4DBF:
+            cjk += 1
+        elif ("a" <= ch <= "z") or ("A" <= ch <= "Z"):
+            latin += 1
+    if kana:
+        return "ja"
+    if cjk:
+        return "zh"
+    if latin:
+        return "en"
+    return ""
+
+
 def build_outgoing_setup(
     model: str,
     target_lang: str = "en",
     voice_name: str = "Fola",
     phrases: list[str] | None = None,
+    source_mode: str = "auto_zh_ja_en",
 ) -> dict[str, Any]:
-    """Build BidiGenerateContent setup payload for outgoing user mic -> translated spoken audio."""
+    """Build BidiGenerateContent setup payload for outgoing user mic -> translated spoken audio.
+
+    source_mode:
+    - "auto_zh_ja_en": the player speaks Mandarin, Japanese, or English. Mandarin is translated
+      into target_lang; Japanese and English are relayed word for word (gemini-live-1).
+    - "zh_only": the player always speaks Mandarin and everything is translated.
+    """
     glossary = ""
     if phrases:
         sample = ", ".join(phrases[:60])
         glossary = f" Use accurate game terms when relevant: {sample}."
+    auto_mode = source_mode != "zh_only"
+    target_name = TARGET_LANG_NAMES.get(target_lang, target_lang)
 
     if model == "gemini-4-live-translate":
+        if auto_mode:
+            # Live Translate always outputs target_lang; echoTargetLanguage relays speech that is
+            # already in the target language. Japanese is still translated when target is English.
+            lt_text = (
+                f"The speaker plays PC tactical shooter games and speaks only Mandarin Chinese, Japanese, "
+                f"or English — never interpret the speech as French, Thai, Korean, or other languages. "
+                f"Translate concisely into natural, casual spoken {target_name} callouts for squadmates."
+            )
+        else:
+            lt_text = (
+                f"The speaker is ALWAYS speaking Mandarin Chinese (Simplified Chinese, zh-CN) "
+                f"while playing PC tactical shooter games. Always interpret the player's input "
+                f"speech strictly as Mandarin Chinese — never as French, Thai, Korean, or other "
+                f"languages. Translate concisely into natural, casual spoken {target_name} "
+                f"callouts for squadmates."
+            )
         setup: dict[str, Any] = {
             "model": f"models/{model}",
             "systemInstruction": {
                 "parts": [
                     {
-                        "text": (
-                            f"The speaker is ALWAYS speaking Mandarin Chinese (Simplified Chinese, zh-CN) "
-                            f"while playing PC tactical shooter games. Always interpret the player's input "
-                            f"speech strictly as Mandarin Chinese — never as French, Thai, Korean, or other "
-                            f"languages. Translate concisely into natural, casual spoken {target_lang} "
-                            f"callouts for squadmates."
-                            + glossary
-                        )
+                        "text": lt_text + glossary
                     }
                 ]
             },
@@ -172,7 +222,7 @@ def build_outgoing_setup(
                 "responseModalities": ["AUDIO"],
                 "translationConfig": {
                     "targetLanguageCode": target_lang,
-                    "echoTargetLanguage": False,
+                    "echoTargetLanguage": bool(auto_mode),
                 },
             },
         }
@@ -199,21 +249,36 @@ def build_outgoing_setup(
     ):
         live_voice = "Achernar"
 
+    if auto_mode:
+        persona = (
+            "You are a real-time voice relay for one player on squad voice chat in a PC game. "
+            "The player speaks ONLY Mandarin Chinese, Japanese, or English — never assume any other language "
+            "(not French, Korean, Thai, etc.). Apply these rules to every utterance:\n"
+            f"1. Mandarin Chinese: translate it into natural, casual, human-sounding spoken {target_name}, "
+            "the way real gamers talk to teammates (natural contractions, relaxed cadence, matching energy).\n"
+            "2. Japanese: do NOT translate. Repeat exactly what the player said, word for word, in Japanese.\n"
+            "3. English: do NOT translate. Repeat exactly what the player said, word for word, in English.\n"
+            "You are a relay, not a conversation partner: even if the player asks a question, never answer it — "
+            "only relay it. Never add commentary, greetings, or explanations. "
+            "Never sound like a robotic announcer or customer-service AI."
+        )
+    else:
+        persona = (
+            f"You are a real-time game voice interpreter speaking for a Mandarin Chinese (zh-CN) "
+            f"player on squad voice chat. Always treat the player's input speech as Mandarin Chinese "
+            f"and translate directly into natural, casual, human-sounding spoken {target_name} "
+            f"the way real gamers talk to teammates (use natural contractions, relaxed human cadence, "
+            f"and matching emotional energy — NEVER sound like a robotic announcer or formal customer-service AI). "
+            f"Speak ONLY the translated callout. NEVER answer the player, NEVER add commentary, and NEVER greet."
+        )
+
     return {
         "setup": {
             "model": f"models/{model}",
             "systemInstruction": {
                 "parts": [
                     {
-                        "text": (
-                            f"You are a real-time game voice interpreter speaking for a Mandarin Chinese (zh-CN) "
-                            f"player on squad voice chat. Always treat the player's input speech as Mandarin Chinese "
-                            f"and translate directly into natural, casual, human-sounding spoken {target_lang} "
-                            f"the way real gamers talk to teammates (use natural contractions, relaxed human cadence, "
-                            f"and matching emotional energy — NEVER sound like a robotic announcer or formal customer-service AI). "
-                            f"Speak ONLY the translated callout. NEVER answer the player, NEVER add commentary, and NEVER greet."
-                            + glossary
-                        )
+                        "text": persona + glossary
                     }
                 ]
             },
@@ -435,6 +500,7 @@ class GeminiLiveClient:
         target_lang: str = "en",
         voice_name: str = "Fola",
         phrases: list[str] | None = None,
+        source_mode: str = "auto_zh_ja_en",
     ) -> LiveTranslationResult:
         """Translate user's mic audio into translated spoken PCM24k audio for VB-CABLE."""
         self._require_ready()
@@ -445,6 +511,7 @@ class GeminiLiveClient:
             target_lang=target_lang,
             voice_name=voice_name,
             phrases=phrases,
+            source_mode=source_mode,
         )
         try:
             return asyncio.run(self._run_session(setup, pcm16k=pcm16k, want_audio=True))
@@ -461,6 +528,7 @@ class GeminiLiveClient:
         target_lang: str = "en",
         voice_name: str = "Fola",
         phrases: list[str] | None = None,
+        source_mode: str = "auto_zh_ja_en",
     ) -> LiveTranslationResult:
         """Translate typed test text into spoken PCM24k audio (uses gemini-live-1 TEXT input)."""
         self._require_ready()
@@ -474,6 +542,7 @@ class GeminiLiveClient:
             target_lang=target_lang,
             voice_name=voice_name,
             phrases=phrases,
+            source_mode=source_mode,
         )
         try:
             res = asyncio.run(self._run_session(setup, text_prompt=cleaned, want_audio=True))
@@ -583,6 +652,7 @@ class PersistentLiveListenSession:
         phrases: list[str] | None = None,
         direction: str = "incoming",
         suppress_audio: bool = False,
+        source_mode: str = "auto_zh_ja_en",
         on_audio_chunk: Callable[[bytes], None] | None = None,
         on_audio_turn_end: Callable[[], None] | None = None,
         on_turn_complete: Callable[[str, str, str], None] | None = None,
@@ -596,6 +666,7 @@ class PersistentLiveListenSession:
         self._phrases = list(phrases or [])
         self._direction = "outgoing" if direction == "outgoing" else "incoming"
         self._suppress_audio = bool(suppress_audio)
+        self._source_mode = source_mode or "auto_zh_ja_en"
         self._on_audio_chunk = on_audio_chunk
         self._on_audio_turn_end = on_audio_turn_end
         self._on_turn_complete = on_turn_complete
@@ -732,6 +803,7 @@ class PersistentLiveListenSession:
                 target_lang=self._target_lang,
                 voice_name=self._voice_name,
                 phrases=self._phrases,
+                source_mode=self._source_mode,
             )
         else:
             setup_msg = build_incoming_setup(

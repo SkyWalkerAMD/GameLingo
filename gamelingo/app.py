@@ -34,13 +34,14 @@ from .config import (
     LANG_SHORT_LABELS,
     PTT_KEYS,
     SPEAK_MODES,
+    SPEAK_SOURCE_MODES,
     TARGET_LANGUAGES,
     AppConfig,
     load_config,
     save_config,
 )
 from .gcp_client import GcpApiError
-from .gemini_live_client import GeminiLiveClient, PersistentLiveSession
+from .gemini_live_client import GeminiLiveClient, PersistentLiveSession, guess_lang_from_text
 from .hotkey import GlobalHotkeyWatcher, capture_next_pressed_key, is_running_as_admin
 from .overlay import SubtitleOverlay
 from .ui_scale import enable_windows_dpi_awareness, get_ui_scale, px, short_device_name
@@ -405,6 +406,7 @@ class GameLingoApp:
         self.var_mic_vad = tk.DoubleVar(value=self.cfg.mic_vad_threshold)
         self.var_duck_mic = tk.BooleanVar(value=self.cfg.speak_duck_during_listen)
         self.var_speak_tgt = tk.StringVar(value=_code_to_label(TARGET_LANGUAGES, self.cfg.speak_target_lang))
+        self.var_speak_source = tk.StringVar(value=_code_to_label(SPEAK_SOURCE_MODES, self.cfg.speak_source_mode))
         self.var_voice = tk.StringVar(value=_code_to_label(self._voice_options, self.cfg.gemini_voice_name))
 
         self.var_overlay_on = tk.BooleanVar(value=self.cfg.overlay_enabled)
@@ -693,9 +695,19 @@ class GameLingoApp:
         self.btn_detect_key = ttk.Button(hk_row, text="测键", width=5, command=self._start_key_detect)
         self.btn_detect_key.pack(side="right", padx=(P(6), 0))
 
-        ttk.Label(speak_card, text="译成 / 音色", style="Card.TLabel").grid(row=4, column=0, sticky="w", padx=(0, P(10)), **rp)
+        ttk.Label(speak_card, text="我说的语言", style="Card.TLabel").grid(row=4, column=0, sticky="w", padx=(0, P(10)), **rp)
+        self.cb_speak_source = ttk.Combobox(
+            speak_card,
+            textvariable=self.var_speak_source,
+            values=[x[0] for x in SPEAK_SOURCE_MODES],
+            state="readonly",
+        )
+        self.cb_speak_source.grid(row=4, column=1, sticky="ew", **rp)
+        self.cb_speak_source.bind("<<ComboboxSelected>>", lambda _e: self._apply_speak_controls_live(restart_if_active=True))
+
+        ttk.Label(speak_card, text="译成 / 音色", style="Card.TLabel").grid(row=5, column=0, sticky="w", padx=(0, P(10)), **rp)
         out_row = ttk.Frame(speak_card, style="Card.TFrame")
-        out_row.grid(row=4, column=1, sticky="ew", **rp)
+        out_row.grid(row=5, column=1, sticky="ew", **rp)
         ttk.Combobox(out_row, textvariable=self.var_speak_tgt, values=[x[0] for x in TARGET_LANGUAGES], state="readonly", width=10).pack(side="left")
         self.cb_voice = ttk.Combobox(
             out_row,
@@ -709,9 +721,9 @@ class GameLingoApp:
         ttk.Button(out_row, text="音色工坊", style="Accent.TButton", command=self._open_voice_studio).pack(side="right", padx=(P(6), 0))
 
         self.lbl_mic_vad = ttk.Label(speak_card, text="麦人声率", style="Card.TLabel")
-        self.lbl_mic_vad.grid(row=5, column=0, sticky="w", padx=(0, P(10)), **rp)
+        self.lbl_mic_vad.grid(row=6, column=0, sticky="w", padx=(0, P(10)), **rp)
         mvad_row = ttk.Frame(speak_card, style="Card.TFrame")
-        mvad_row.grid(row=5, column=1, sticky="ew", **rp)
+        mvad_row.grid(row=6, column=1, sticky="ew", **rp)
         self.scale_mic_vad = self._make_scale(
             mvad_row, from_=0.20, to=0.85, resolution=0.02, variable=self.var_mic_prob,
             command=lambda _v: self._apply_vad_live(),
@@ -721,7 +733,7 @@ class GameLingoApp:
         self.pb_mic_cfg.pack(side="right", padx=(P(10), 0))
 
         opts_row = ttk.Frame(speak_card, style="Card.TFrame")
-        opts_row.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(P(6), 0))
+        opts_row.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(P(6), 0))
         ttk.Checkbutton(
             opts_row,
             text="播报时暂避麦",
@@ -736,9 +748,9 @@ class GameLingoApp:
         ).pack(side="left", padx=(P(14), 0))
 
         self.lbl_voice_engine = ttk.Label(speak_card, text="", style="Auto.TLabel")
-        self.lbl_voice_engine.grid(row=7, column=0, columnspan=2, sticky="w", pady=(P(6), 0))
+        self.lbl_voice_engine.grid(row=8, column=0, columnspan=2, sticky="w", pady=(P(6), 0))
         self.lbl_speak_route = ttk.Label(speak_card, text="", style="Muted.TLabel")
-        self.lbl_speak_route.grid(row=8, column=0, columnspan=2, sticky="w", pady=(P(2), 0))
+        self.lbl_speak_route.grid(row=9, column=0, columnspan=2, sticky="w", pady=(P(2), 0))
 
         # Overlay & voice tests
         ov_card = ttk.Labelframe(parent, text="字幕浮窗与语音测试", padding=P(12))
@@ -802,7 +814,8 @@ class GameLingoApp:
             text=f"{short_device_name(self.var_mic.get())}  →  {short_device_name(self.var_output.get())}"
         )
         ss["detail2"].configure(
-            text=f"{self._resolve_model_from_cfg()} · 音色 {voice_short} · 热键 {key}"
+            text=f"{self._resolve_model_from_cfg()} · 音色 {voice_short} · 热键 {key} · "
+            + ("自动识别中/日/英" if self.cfg.speak_source_mode != "zh_only" else "只说中文")
         )
 
     def _toggle_key_visibility(self) -> None:
@@ -885,6 +898,7 @@ class GameLingoApp:
         self.cfg.mic_device_name = self.var_mic.get() or self.cfg.mic_device_name
         self.cfg.tts_output_device_name = self.var_output.get() or self.cfg.tts_output_device_name
         self.cfg.speak_duck_during_listen = bool(self.var_duck_mic.get())
+        self.cfg.speak_source_mode = _label_to_code(SPEAK_SOURCE_MODES, self.var_speak_source.get(), "auto_zh_ja_en")
         self.cfg.gemini_voice_name = _label_to_code(self._voice_options, self.var_voice.get(), "Achernar")
 
         use_38 = should_use_expressive_tts(self.cfg.gemini_voice_name, self.cfg.speak_voice_engine)
@@ -953,6 +967,7 @@ class GameLingoApp:
         self.cfg.mic_vad_threshold = float(self.var_mic_vad.get())
         self.cfg.mic_silence_ms = int(self.var_silence_ms.get())
         self.cfg.speak_duck_during_listen = bool(self.var_duck_mic.get())
+        self.cfg.speak_source_mode = _label_to_code(SPEAK_SOURCE_MODES, self.var_speak_source.get(), "auto_zh_ja_en")
         self.cfg.speak_target_lang = _label_to_code(TARGET_LANGUAGES, self.var_speak_tgt.get(), "en")
         self.cfg.overlay_enabled = bool(self.var_overlay_on.get())
         self.cfg.overlay_click_through = bool(self.var_overlay_lock.get())
@@ -1154,6 +1169,7 @@ class GameLingoApp:
                 phrases=self.cfg.effective_phrases(),
                 direction="outgoing",
                 suppress_audio=use_38,
+                source_mode=self.cfg.speak_source_mode,
                 on_audio_chunk=self.speak_player.enqueue_chunk,
                 on_audio_turn_end=self.speak_player.end_turn,
                 on_turn_complete=self._on_live_speak_turn_complete,
@@ -1449,11 +1465,22 @@ class GameLingoApp:
         else:
             self._ui_queue.put(("log", f"[听·{log_lang}] {trans}"))
 
+    def _speak_log_tag(self, orig: str) -> str:
+        """Outgoing log tag, e.g. '说·ZH→EN' when translated or '说·JA 原样' when relayed."""
+        lang = guess_lang_from_text(orig)
+        if not lang:
+            return "说"
+        tgt = (self.cfg.speak_target_lang or "en").split("-", 1)[0].upper()
+        relay = self.cfg.speak_source_mode != "zh_only" and lang != "zh"
+        if relay or lang.upper() == tgt:
+            return f"说·{lang.upper()} 原样"
+        return f"说·{lang.upper()}→{tgt}"
+
     def _on_live_speak_turn_complete(self, orig: str, trans: str, _detected_lang: str) -> None:
         if self._shutting_down or (not trans and not orig):
             return
         self._ui_queue.put(("subtitle", ("out", orig, trans or "(语音已发送)", "")))
-        self._ui_queue.put(("log", f"[说] {orig or '(语音)'}  =>  {trans or '(语音已输出)'}"))
+        self._ui_queue.put(("log", f"[{self._speak_log_tag(orig)}] {orig or '(语音)'}  =>  {trans or '(语音已输出)'}"))
         if trans and should_use_expressive_tts(self.cfg.gemini_voice_name, self.cfg.speak_voice_engine):
             self._speak_tts_queue.put(trans)
 
@@ -1500,6 +1527,7 @@ class GameLingoApp:
                 target_lang=self.cfg.speak_target_lang,
                 voice_name=self.cfg.gemini_voice_name,
                 phrases=self.cfg.effective_phrases(),
+                source_mode=self.cfg.speak_source_mode,
             )
             translated = res.translated_text or text
             if translated:
