@@ -2,6 +2,46 @@
 
 所有日期均按 **Asia/Tokyo (UTC+9 / JST)** 记录。
 
+## [0.17.0] - 2027-01-02
+
+### Fixed (稳定性与 P0/P1 核心治理)
+- **修复静音态热改词表崩溃与误开麦（P0-1）**：`app.py` 新增 `_restart_speak_preserving_state()`，移除 `_apply_glossary_live()` 中不存在的 `_set_toggle_mic_active` 调用；在默认 `toggle` 静音状态下点击「应用词表」或切换音色/语种时，仅热重建持久 WebSocket 会话而不再强制打开麦克风。
+- **修复启用定制声线后听译长连接永久建连失败（P0-2）**：`gemini_live_client.py` 抽取公共 `_sanitize_live_prebuilt_voice()`，在 `build_incoming_setup()` 与 `build_outgoing_setup()` 的 `gemini-live-1` 分支统一清洗 `voice_*` / `voicekey_*` / `replicate`，避免非法定制声线 ID 传入 `prebuiltVoiceConfig.voiceName`。
+- **修复 WASAPI 回环失联静默卡死与 PortAudio 阻塞停机僵尸锁死（P0-3 / P0-4）**：
+  - `StreamingLoopbackListener` 新增 `stream.is_active()` 失联检测、移除短读 `OSError` 静默吞错、在等待后重读可用帧数，并支持 3 次退避自动重建流与 `on_fatal_stop` 状态同步（`StreamingMicListener` 同步支持通道数回退与自动重连）。
+  - `_PortAudioManager` 改为持有真实流对象映射并新增受锁保护的 `abort_stream()`（优先经 `pyaudio.pa.abort_stream(stream._stream)` 立即中止底层流，关流后调用为空操作杜绝 UAF 竞态）与 `shutdown(force=True)`，彻底解除 `stop()` 遇失联端点时的僵尸线程与“刷新设备”锁死。
+  - `_enumerate_from_pa()` 补齐无 WASAPI 与单设备 `OSError` 异常隔离。
+- **修复 Hold 热键 83 Hz 死循环风暴与热键误触发（P0-5）**：
+  - `GlobalHotkeyWatcher` 的 `hold` 模式改为上升沿激活，校验失败回调 `sync_active(False)` 不再以 83 Hz 狂刷提示音和日志；`_run()` 全程异常保护并上报 `on_error`，线程永不静默死亡；`open_mic`/暂停态改事件等待零高频轮询；`toggle` 模式摒弃跨进程竞争的 `0x0001` 位并屏蔽字母/数字热键的 `Ctrl/Alt/Win` 修饰组合；`capture_next_pressed_key()` 剔除通用 `0x10/0x11/0x12`，正确识别 `RALT`/`RCTRL`。
+  - 启动时保留「测键」绑定的任意自定义热键（不再重启重置回 `T`），测键期间暂停热键响应且先更新键位再恢复。
+- **修复播报队列无界延迟雪崩并支持即时打断（P0-6）**：
+  - `StreamingAudioPlayer` 增设 `MAX_QUEUE_BYTES`（3 秒上限，超限丢弃最旧未播分片）、新增 `flush()` / `interrupt()` 立即清空待播队列并中止当前播放、采用有状态 `AudioResampler` 与 `<=40 ms` 小块可打断写入消除分片边界咔哒声，输出流热保活 3 秒避免 400 ms 网络抖动截尾。
+- **修复 Gemini Live 长连接轮换丢句、热待机退化与打断信号处理（P1-1 ~ P1-5）**：
+  - `build_incoming_setup()` / `build_outgoing_setup()` 为 `gemini-live-1` 启用 `contextWindowCompression.slidingWindow`，消除长局 15 分钟纯音频硬断连风险。
+  - `PersistentLiveListenSession` 维护精确的 `pending_turns` 计数（每次 `turnComplete` 减 1 而不直接归零，保障双句连发遇 12 轮/`GoAway` 不截杀第二句）、解析 `goAway.timeLeft` 并立即唤醒空闲 `sender()`、`receiver()` 增加 `finally` 兜底清理未完成流式字幕与音频轮次。
+  - 解析 `serverContent.interrupted`（`parse_server_content_ex()`），抢话打断时清空缓冲、清流式字幕并冲洗 Live 直连播报队列（同时在 3.8 TTS `suppress_audio=True` 模式下不误切正在播报的 3.8 TTS 语音）；跳过 `thought` part 并防 base64/奇数字节异常。
+  - 精确按实际 `ws.send` 业务流量计算 100 s 热待机余量（空事件不再重置计时撞上 120 s `1008`）；可恢复断连保持 `eager_connect = True` 与抖动退避（健康长连接 `>=10 s` 自动重置退避），不可恢复错误（`api key not valid` / `permission denied` / `spend cap` / `1007`）触发 `on_fatal_error` 停止无限重连并在浮窗红字告警；`_in_queue` 有界限容（120 项）+ 过期旧音频裁剪 + `request_stop()` 立即取消握手与休眠 + 闭环 `RuntimeError` 防护。
+- **修复音频 DSP 精度、回声门控竞态与 Silero VAD 漂移（P1-8 ~ P1-11）**：
+  - 修复 `AudioResampler` 非整数采样率（44.1 kHz / 8 kHz 蓝牙 HFP）每块多跳 1 采样的 `+1.0` 相位 Bug，并按抽取比自适应扩展 FIR 阶数（31–191 taps，改善 96 kHz / 192 kHz 抗混叠）及跨块奇数字节拼接。
+  - 5.1 / 7.1 下混权重严格归一化至 `1.00`（跳过 LFE 且保持中置人声响度）消除滤波前削波；全链路 PCM16 工具函数兼容奇数字节输入；`prepare_output_pcm16` 补齐下采样抗混叠、除零防护与高音量 `tanh` 软限幅。
+  - `VoicePreProcessor` 改为先算 `speech_gate` 再更新噪底估计，加入稳态高风扇噪底（`< 0.017 RMS` 连续 8 帧）慢收敛与逐样本增益斜坡（消除块边界拉链声），同时完整保护 `0.018–0.021 RMS` 夜间轻声说话不抽搐、防 `noise_floor=0` 除零。
+  - `EchoGate` 升级为引用计数（`acquire()` / `release()`）消除预览/测试/实时播报并发踩踏；`StreamingLoopbackListener` 将门控检查前移至 DSP/拼帧之前防解封瞬间漏回声。
+  - `SileroVadDetector` 改用内存字节流加载共享单 `InferenceSession` 权重（防非 ASCII 路径问题与双倍内存），扩充 `except (ImportError, OSError)` 保护缺 VC++ 运行库；`StreamingVadSegmenter` 全程 `RLock` 保护，低静音跳帧、句末与长时非语音自动重置 LSTM 状态防漂移。
+- **修复音色工坊跨线程 Tk 违例、`requests.Session` 并发与异常脱敏（P1-6 / P1-7 / P2）**：
+  - `_play_headset_preview_pcm()` 改为仅读纯 Python 配置字段不再跨线程访问 `tk.StringVar`；`VoiceStudioDialog` 绑定 `<Destroy>` 取消定时器、出声前校验未关闭与序号防乱序、打开不再覆盖已保存语气、删除当前在用音色自动回退 `Achernar`、新增音色库分页「加载更多」并按屏幕工作区自适应尺寸。
+  - `GeminiVoicesClient` 改用 `threading.local()` 线程隔离 `Session` 并提供 `close()`、所有异常重抛改为 `from None` 切断请求头泄漏链、修复 SSE `"error": null` 误判与 `status == "failed"` 检测、`delete_voice` 去前缀并 URL 编码；`_speak_tts_worker_loop` 接收快照并外层兜底 `Exception`；`extract_pcm_from_wav()` 校验 16-bit 位宽与损坏拦截。
+- **修复关窗僵尸化、测耳机播报 Prompt 错配、字幕浮窗多屏/防抢焦点/防掉底与配置防损坏（P1-12 ~ P1-15）**：
+  - `_collect_config()` / `_apply_vad_live()` 对 Spinbox 做安全解析钳制；`_on_close()` 分段容错 + 并发 `request_stop()` 扇出 + 保留 `_speak_tts_queue` `None` 退出哨兵，彻底消除关窗卡死与无法关闭。
+  - `_poll_ui_queue()` 设单批 64 条上限、合并去重电平更新、按方向隔离流式字幕与正式字幕、修复长连接「已就绪」状态恢复浮窗顶栏；`_log()` 裁剪保留最多 800 行；运行中切换设备/语种自动安全热重启。
+  - 「测耳机中文播报」改为 `direction="incoming"` 走听译 `build_incoming_setup()`，不再误走外发英文原样复读 Prompt。
+  - `SubtitleOverlay` 与 `ui_scale.py`：64 位安全 `SetWindowLongPtrW` + `WS_EX_NOACTIVATE` + `SetWindowPos(SWP_FRAMECHANGED)` + `SW_SHOWNOACTIVATE` 防止抢占全屏游戏焦点；通过 Win32 `EnumDisplayMonitors` 完整支持多显示器负坐标与副屏记忆；触底自动向上推移防止最新行掉出屏幕；`visible=False` 消除启动闪窗；主体全区域支持拖拽；`scale_from_dpi` / `px` 增加 `NaN`/`Inf` 防护并校验 Win32 DPI API 返回值。
+  - `load_config()` 改用 `utf-8-sig` 兼容 BOM，解析失败或非对象 JSON 时先自动备份 `config.local.json.corrupt.<timestamp>.bak` 再恢复默认并告警，全 47 字段做类型强转与范围钳制；`save_config()` 使用唯一临时文件 + `fsync` + 短重试 `os.replace` 且失败必清理临时文件不留明文密钥。
+  - `main.py` 新增 Windows 单实例互斥锁、脱敏崩溃日志落盘（`gamelingo-crash.log` 剥离 `AIza...` / `voice_...`）及冻结态自检参数 `--self-check`；GitHub Actions 拆分最小权限 `build-windows` (`contents: read`) + `release` (`contents: write`) 并在打包后执行 `GameLingo.exe --self-check` 冒烟门禁；同步更新 `config.example.json`。
+
+### Verified
+- **独立只读红队代码复审**：排查并即时收口全部 3 项 High（`pyaudiowpatch.pa.abort_stream` 与关流 UAF 保护、`已就绪` 浮窗状态恢复、`pending_turns` 递减防双句轮换丢句）、2 项 Medium（3.8 TTS 禁误打断、`VoicePreProcessor` 保护夜间轻声）与 3 项 Low（`utf-8-sig` BOM、健康长连接重置退避、关窗哨兵/测键解禁/`all_voice` 15s 顺序）。
+- **单元测试 & 变异验证**：从 51 项扩充至 **87 项**离线单元测试全部通过；对新增核心守卫执行 **19 项源码级变异验证**，19/19 全部被对应单测精确击杀（`killed=19/19`），恢复后 87/87 全绿。
+
 ## [0.16.0] - 2027-01-02
 
 ### Added

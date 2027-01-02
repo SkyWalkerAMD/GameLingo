@@ -9,11 +9,13 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows:
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -37,6 +39,19 @@ jobs:
         run: |
           pyinstaller --noconfirm --clean --windowed --onefile --name GameLingo --collect-all pyaudiowpatch --collect-all websockets --collect-binaries onnxruntime --add-data "gamelingo/assets;gamelingo/assets" main.py
 
+      - name: Smoke test frozen executable
+        shell: pwsh
+        run: |
+          $outFile = 'dist\self-check.out.txt'
+          $errFile = 'dist\self-check.err.txt'
+          $proc = Start-Process -FilePath '.\dist\GameLingo.exe' -ArgumentList '--self-check' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+          if (Test-Path $outFile) { Get-Content $outFile }
+          if (Test-Path $errFile) { Get-Content $errFile }
+          Remove-Item $outFile, $errFile -ErrorAction SilentlyContinue
+          if ($proc.ExitCode -ne 0) {
+            throw "Frozen executable --self-check failed with exit code $($proc.ExitCode)"
+          }
+
       - name: Generate SHA-256 checksum
         shell: pwsh
         run: |
@@ -52,8 +67,20 @@ jobs:
             dist/GameLingo.exe
             dist/GameLingo.exe.sha256
 
+  release:
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: GameLingo-windows-x64
+          path: dist
+
       - name: Create GitHub Release on tag
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |

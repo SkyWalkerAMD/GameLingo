@@ -7,9 +7,72 @@ import time
 import tkinter as tk
 from dataclasses import dataclass
 
+from .ui_scale import clamp_window_to_monitors, fit_rect_above_bottom, get_monitor_rects
+
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
 WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
+
+HWND_TOPMOST = -1
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+SW_SHOWNOACTIVATE = 4
+
+_WIN32_FUNCS = None
+_WIN32_PROBED = False
+
+
+def _get_win32_funcs():
+    """Return 64-bit-safe user32 function bindings on Windows, else None."""
+    global _WIN32_FUNCS, _WIN32_PROBED
+    if _WIN32_PROBED:
+        return _WIN32_FUNCS
+    _WIN32_PROBED = True
+    if not hasattr(ctypes, "WinDLL"):
+        return None
+    try:
+        from ctypes import wintypes
+
+        u32 = ctypes.WinDLL("user32")
+        long_ptr = ctypes.c_ssize_t
+
+        get_parent = u32.GetParent
+        get_parent.argtypes = [wintypes.HWND]
+        get_parent.restype = wintypes.HWND
+
+        get_wl = getattr(u32, "GetWindowLongPtrW", None) or u32.GetWindowLongW
+        get_wl.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_wl.restype = long_ptr
+
+        set_wl = getattr(u32, "SetWindowLongPtrW", None) or u32.SetWindowLongW
+        set_wl.argtypes = [wintypes.HWND, ctypes.c_int, long_ptr]
+        set_wl.restype = long_ptr
+
+        set_wp = u32.SetWindowPos
+        set_wp.argtypes = [
+            wintypes.HWND,
+            long_ptr,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        set_wp.restype = wintypes.BOOL
+
+        show_win = u32.ShowWindow
+        show_win.argtypes = [wintypes.HWND, ctypes.c_int]
+        show_win.restype = wintypes.BOOL
+
+        _WIN32_FUNCS = (get_parent, get_wl, set_wl, set_wp, show_win)
+    except Exception:
+        _WIN32_FUNCS = None
+    return _WIN32_FUNCS
 
 
 @dataclass
@@ -38,19 +101,26 @@ class SubtitleOverlay:
         y: int | None = None,
         on_position_change=None,
         ui_scale: float = 1.0,
+        visible: bool = True,
     ) -> None:
         self._master = master
         self._scale = max(1.0, float(ui_scale))
-        self._opacity = opacity
-        self._font_size = font_size
-        self._max_lines = max(1, int(max_lines))
-        self._show_original = show_original
-        self._click_through = click_through
+        self._opacity = max(0.25, min(1.0, float(opacity)))
+        self._font_size = max(11, min(32, int(font_size)))
+        self._max_lines = max(1, min(8, int(max_lines)))
+        self._show_original = bool(show_original)
+        self._click_through = bool(click_through)
         self._auto_clear_s = max(0, int(auto_clear_s))
         self._on_position_change = on_position_change
+        self._visible = bool(visible)
+        self._alive = True
+        self._dirty = False
+        self._tick_after_id: str | None = None
+        self._last_geom: tuple[int, int, int, int] | None = None
+        self._dragging = False
 
         self._entries: list[SubtitleEntry] = []
-        # Streaming (not yet final) line shown below the finished ones; replaced by push_entry().
+        # Streaming (not yet final) line shown below the finished ones; replaced by same-direction push_entry().
         self._live: SubtitleEntry | None = None
         self._live_main_lbl: tk.Label | None = None
         self._live_orig_lbl: tk.Label | None = None
@@ -59,23 +129,31 @@ class SubtitleOverlay:
         self._status_color = "#7dd3fc"
 
         self.win = tk.Toplevel(master)
+        # Keep hidden until geometry, styles, and Win32 extended styles are configured (no startup flash).
+        self.win.withdraw()
         self.win.title("GameLingo Subtitle Overlay")
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
-        self.win.attributes("-alpha", max(0.2, min(1.0, opacity)))
+        self.win.attributes("-alpha", self._opacity)
         self.win.configure(bg="#0b1220")
 
         screen_w = master.winfo_screenwidth()
         screen_h = master.winfo_screenheight()
         s = self._scale
         self._min_w = int(520 * s)
-        width = min(int(820 * s), max(self._min_w, int(screen_w * 0.44)))
-        init_x = x if x is not None else (screen_w - width) // 2
-        init_y = y if y is not None else max(int(40 * s), screen_h - int(210 * s))
-        # Keep a remembered position on screen even if DPI or resolution changed since it was saved.
-        init_x = max(0, min(int(init_x), max(0, screen_w - int(120 * s))))
-        init_y = max(0, min(int(init_y), max(0, screen_h - int(60 * s))))
-        self.win.geometry(f"{width}x{int(150 * s)}+{init_x}+{init_y}")
+        self._width = min(int(820 * s), max(self._min_w, int(screen_w * 0.44)))
+        init_h = int(150 * s)
+        default_x = (screen_w - self._width) // 2
+        default_y = max(int(40 * s), screen_h - int(210 * s))
+        raw_x = default_x if x is None else int(x)
+        raw_y = default_y if y is None else int(y)
+        monitors = get_monitor_rects(master)
+        init_x, init_y = clamp_window_to_monitors(
+            raw_x, raw_y, self._width, init_h, monitors, default_x, default_y
+        )
+        self._anchor_x = int(init_x)
+        self._anchor_y = int(init_y)
+        self.win.geometry(f"{self._width}x{init_h}+{self._anchor_x}+{self._anchor_y}")
 
         self._outer = tk.Frame(
             self.win,
@@ -102,9 +180,9 @@ class SubtitleOverlay:
 
         self._hint_label = tk.Label(
             self._header,
-            text="穿透锁定中" if click_through else "拖动调整位置",
+            text="穿透锁定中" if self._click_through else "解锁：可拖动调整位置",
             font=("Microsoft YaHei UI", 8),
-            fg="#94a3b8",
+            fg="#64748b" if self._click_through else "#fbbf24",
             bg="#0f172a",
             anchor="e",
         )
@@ -113,48 +191,108 @@ class SubtitleOverlay:
         self._body = tk.Frame(self._outer, bg="#0f172a")
         self._body.pack(fill="both", expand=True)
 
-        for widget in (self._outer, self._header, self._status_label, self._hint_label, self._body):
-            widget.bind("<ButtonPress-1>", self._start_drag)
-            widget.bind("<B1-Motion>", self._on_drag)
-            widget.bind("<ButtonRelease-1>", self._end_drag)
+        # Bind directly on the Toplevel so all dynamic child Labels inherit drag support automatically.
+        self.win.bind("<ButtonPress-1>", self._start_drag)
+        self.win.bind("<B1-Motion>", self._on_drag)
+        self.win.bind("<ButtonRelease-1>", self._end_drag)
 
         self.win.update_idletasks()
-        self.set_click_through(click_through)
-        self._render()
-        self._tick_cleanup()
+        self.set_click_through(self._click_through)
+        self._dirty = True
+        if self._visible:
+            self.set_visible(True)
+        self._tick_after_id = self.win.after(1000, self._tick_cleanup)
+
+    def _is_ready(self) -> bool:
+        try:
+            return bool(self._alive and self.win.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def _get_hwnd(self) -> int:
+        funcs = _get_win32_funcs()
+        wid = int(self.win.winfo_id())
+        if funcs is None:
+            return wid
+        get_parent = funcs[0]
+        try:
+            parent = int(get_parent(wid) or 0)
+            return parent if parent else wid
+        except Exception:
+            return wid
+
+    def _apply_win32_exstyle(self) -> None:
+        funcs = _get_win32_funcs()
+        if funcs is None or not self._is_ready():
+            return
+        _get_parent, get_wl, set_wl, set_wp, _show_win = funcs
+        try:
+            self.win.update_idletasks()
+            hwnd = self._get_hwnd()
+            style = int(get_wl(hwnd, GWL_EXSTYLE))
+            style |= WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+            if self._click_through:
+                style |= WS_EX_TRANSPARENT
+            else:
+                style &= ~WS_EX_TRANSPARENT
+            set_wl(hwnd, GWL_EXSTYLE, style)
+            set_wp(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+        except Exception:
+            pass
 
     def set_visible(self, visible: bool) -> None:
-        if visible:
-            self.win.deiconify()
-            self.win.attributes("-topmost", True)
-            self.win.update_idletasks()
-            self.set_click_through(self._click_through)
+        if not self._is_ready():
+            return
+        self._visible = bool(visible)
+        if self._visible:
+            if self._dirty:
+                self._render()
+            self._apply_win32_exstyle()
+            funcs = _get_win32_funcs()
+            if funcs is not None:
+                # Apply WS_EX_NOACTIVATE before showing and reinforce with SW_SHOWNOACTIVATE + TOPMOST.
+                self.win.deiconify()
+                self.win.attributes("-topmost", True)
+                self._apply_win32_exstyle()
+                try:
+                    _get_parent, _get_wl, _set_wl, set_wp, show_win = funcs
+                    hwnd = self._get_hwnd()
+                    show_win(hwnd, SW_SHOWNOACTIVATE)
+                    set_wp(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    )
+                except Exception:
+                    pass
+            else:
+                self.win.deiconify()
+                self.win.attributes("-topmost", True)
+                self.win.update_idletasks()
         else:
             self.win.withdraw()
 
     def set_click_through(self, enabled: bool) -> None:
+        if not self._is_ready():
+            return
         self._click_through = bool(enabled)
         self._hint_label.configure(
             text="穿透锁定中" if self._click_through else "解锁：可拖动调整位置",
             fg="#64748b" if self._click_through else "#fbbf24",
         )
-        user32 = getattr(ctypes, "windll", None)
-        if user32 is None:
-            return
-        try:
-            self.win.update_idletasks()
-            hwnd = ctypes.windll.user32.GetParent(self.win.winfo_id())
-            if not hwnd:
-                hwnd = self.win.winfo_id()
-            style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            if self._click_through:
-                style |= WS_EX_LAYERED | WS_EX_TRANSPARENT
-            else:
-                style |= WS_EX_LAYERED
-                style &= ~WS_EX_TRANSPARENT
-            ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
-        except Exception:
-            pass
+        self._apply_win32_exstyle()
 
     def configure_style(
         self,
@@ -165,21 +303,32 @@ class SubtitleOverlay:
         show_original: bool,
         auto_clear_s: int,
     ) -> None:
+        if not self._is_ready():
+            return
         self._opacity = max(0.25, min(1.0, float(opacity)))
         self._font_size = max(11, min(32, int(font_size)))
         self._max_lines = max(1, min(8, int(max_lines)))
         self._show_original = bool(show_original)
         self._auto_clear_s = max(0, int(auto_clear_s))
         self.win.attributes("-alpha", self._opacity)
-        self._render()
+        if self._visible:
+            self._render()
+        else:
+            self._dirty = True
 
     def set_status(self, text: str, color: str = "#7dd3fc") -> None:
+        if not self._is_ready():
+            return
         self._status_text = text
         self._status_color = color
         self._status_label.configure(text=text, fg=color)
 
     def push_entry(self, direction: str, original: str, translated: str, lang_tag: str = "") -> None:
-        self._live = None
+        if not self._is_ready():
+            return
+        # Only clear the streaming line when the final entry belongs to the same direction.
+        if self._live is not None and self._live.direction == direction:
+            self._live = None
         self._entries.append(
             SubtitleEntry(
                 direction=direction,
@@ -191,7 +340,10 @@ class SubtitleOverlay:
         )
         if len(self._entries) > self._max_lines:
             self._entries = self._entries[-self._max_lines :]
-        self._render()
+        if self._visible:
+            self._render()
+        else:
+            self._dirty = True
 
     LIVE_STALE_S = 10.0
 
@@ -208,22 +360,42 @@ class SubtitleOverlay:
         return f"{tag} {entry.translated} …" if entry.translated else f"{tag} …"
 
     def set_live_entry(self, direction: str, original: str, translated: str, lang_tag: str = "") -> None:
-        """Show or update the streaming line; empty original and translation removes it."""
+        """Show or update the streaming line; empty original and translation removes matching live line."""
+        if not self._is_ready():
+            return
         original = (original or "").strip()
         translated = (translated or "").strip()
+        lang_tag = (lang_tag or "").strip().upper()
         if not original and not translated:
-            if self._live is not None:
+            if self._live is not None and (not direction or self._live.direction == direction):
                 self._live = None
-                self._render()
+                if self._visible:
+                    self._render()
+                else:
+                    self._dirty = True
             return
+
+        if self._live is not None and (
+            self._live.direction == direction
+            and self._live.original == original
+            and self._live.translated == translated
+            and self._live.lang_tag == lang_tag
+        ):
+            self._live.timestamp = time.monotonic()
+            return
+
         had_live = self._live is not None
         self._live = SubtitleEntry(
             direction=direction,
             original=original,
             translated=translated,
             timestamp=time.monotonic(),
-            lang_tag=(lang_tag or "").strip().upper(),
+            lang_tag=lang_tag,
         )
+        if not self._visible:
+            self._dirty = True
+            return
+
         want_orig = bool(self._show_original and original)
         main_lbl, orig_lbl = self._live_main_lbl, self._live_orig_lbl
         if (
@@ -232,41 +404,62 @@ class SubtitleOverlay:
             and main_lbl.winfo_exists()
             and (orig_lbl is not None) == want_orig
         ):
-            # Fast path: only retext the existing labels instead of rebuilding the whole body.
-            main_lbl.configure(text=self.live_main_text(self._live))
-            if orig_lbl is not None:
+            # Fast path: only retext/recolor existing labels instead of rebuilding the whole body.
+            live_fg = "#cbd5e1" if direction == "in" else "#86efac"
+            main_lbl.configure(text=self.live_main_text(self._live), fg=live_fg)
+            if orig_lbl is not None and orig_lbl.winfo_exists():
                 orig_lbl.configure(text=f"    {original}")
             self._fit_height()
             return
         self._render()
 
     def clear(self) -> None:
+        if not self._is_ready():
+            return
         self._entries.clear()
         self._live = None
-        self._render()
+        if self._visible:
+            self._render()
+        else:
+            self._dirty = True
 
     def _start_drag(self, event: tk.Event) -> None:
-        if self._click_through:
+        if not self._is_ready() or self._click_through:
             return
+        self._dragging = True
         self._drag_offset = (event.x_root - self.win.winfo_x(), event.y_root - self.win.winfo_y())
 
     def _on_drag(self, event: tk.Event) -> None:
-        if self._click_through:
+        if not self._is_ready() or self._click_through or not self._dragging:
             return
-        nx = event.x_root - self._drag_offset[0]
-        ny = event.y_root - self._drag_offset[1]
+        nx = int(event.x_root - self._drag_offset[0])
+        ny = int(event.y_root - self._drag_offset[1])
+        self._anchor_x = nx
+        self._anchor_y = ny
+        self._last_geom = None
         self.win.geometry(f"+{nx}+{ny}")
 
     def _end_drag(self, _event: tk.Event) -> None:
-        if self._click_through or not self._on_position_change:
+        if not self._is_ready() or self._click_through or not self._dragging:
             return
-        self._on_position_change(self.win.winfo_x(), self.win.winfo_y())
+        self._dragging = False
+        self._anchor_x = int(self.win.winfo_x())
+        self._anchor_y = int(self.win.winfo_y())
+        self._last_geom = None
+        if self._on_position_change:
+            self._on_position_change(self._anchor_x, self._anchor_y)
 
     def _render(self) -> None:
+        if not self._is_ready():
+            return
+        self._dirty = False
         for child in self._body.winfo_children():
             child.destroy()
         self._live_main_lbl = None
         self._live_orig_lbl = None
+
+        wrap_main = max(int(420 * self._scale), self._width - int(40 * self._scale))
+        wrap_orig = max(int(420 * self._scale), self._width - int(56 * self._scale))
 
         if not self._entries and self._live is None:
             lbl = tk.Label(
@@ -295,7 +488,7 @@ class SubtitleOverlay:
                     bg="#0f172a",
                     anchor="w",
                     justify="left",
-                    wraplength=max(int(420 * self._scale), self.win.winfo_width() - int(40 * self._scale)),
+                    wraplength=wrap_main,
                 ).pack(fill="x")
 
                 if self._show_original and entry.original:
@@ -307,7 +500,7 @@ class SubtitleOverlay:
                         bg="#0f172a",
                         anchor="w",
                         justify="left",
-                        wraplength=max(int(420 * self._scale), self.win.winfo_width() - int(56 * self._scale)),
+                        wraplength=wrap_orig,
                     ).pack(fill="x")
 
             if self._live is not None:
@@ -322,7 +515,7 @@ class SubtitleOverlay:
                     bg="#0f172a",
                     anchor="w",
                     justify="left",
-                    wraplength=max(int(420 * self._scale), self.win.winfo_width() - int(40 * self._scale)),
+                    wraplength=wrap_main,
                 )
                 self._live_main_lbl.pack(fill="x")
                 if self._show_original and live.original:
@@ -334,19 +527,29 @@ class SubtitleOverlay:
                         bg="#0f172a",
                         anchor="w",
                         justify="left",
-                        wraplength=max(int(420 * self._scale), self.win.winfo_width() - int(56 * self._scale)),
+                        wraplength=wrap_orig,
                     )
                     self._live_orig_lbl.pack(fill="x")
 
         self._fit_height()
 
     def _fit_height(self) -> None:
+        if not self._is_ready() or not self._visible:
+            return
         self.win.update_idletasks()
         needed_h = max(int(92 * self._scale), self._outer.winfo_reqheight() + 4)
-        w = max(self._min_w, self.win.winfo_width())
-        self.win.geometry(f"{w}x{needed_h}+{self.win.winfo_x()}+{self.win.winfo_y()}")
+        w = max(self._min_w, self._width)
+        monitors = get_monitor_rects(self._master)
+        draw_x, draw_y = fit_rect_above_bottom(self._anchor_x, self._anchor_y, w, needed_h, monitors)
+        geom = (w, needed_h, int(draw_x), int(draw_y))
+        if geom != self._last_geom:
+            self._last_geom = geom
+            self.win.geometry(f"{w}x{needed_h}+{int(draw_x)}+{int(draw_y)}")
 
     def _tick_cleanup(self) -> None:
+        self._tick_after_id = None
+        if not self._is_ready():
+            return
         now = time.monotonic()
         changed = False
         if self._live is not None and (now - self._live.timestamp) >= self.LIVE_STALE_S:
@@ -359,11 +562,21 @@ class SubtitleOverlay:
             if len(self._entries) != before:
                 changed = True
         if changed:
-            self._render()
-        if self.win.winfo_exists():
-            self.win.after(1000, self._tick_cleanup)
+            if self._visible:
+                self._render()
+            else:
+                self._dirty = True
+        if self._is_ready():
+            self._tick_after_id = self.win.after(1000, self._tick_cleanup)
 
     def destroy(self) -> None:
+        self._alive = False
+        if self._tick_after_id is not None:
+            try:
+                self.win.after_cancel(self._tick_after_id)
+            except tk.TclError:
+                pass
+            self._tick_after_id = None
         try:
             self.win.destroy()
         except tk.TclError:

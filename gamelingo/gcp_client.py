@@ -64,12 +64,19 @@ def normalize_translate_lang(bcp47: str) -> str:
 
 def extract_pcm_from_wav(wav_bytes: bytes) -> tuple[bytes, int, int]:
     """Decode WAV container bytes returned by Cloud TTS LINEAR16 into raw PCM16."""
-    if wav_bytes[:4] != b"RIFF":
+    if not wav_bytes or wav_bytes[:4] != b"RIFF":
         return wav_bytes, 24000, 1
-    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
-        rate = wf.getframerate()
-        channels = wf.getnchannels()
-        frames = wf.readframes(wf.getnframes())
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            if wf.getsampwidth() != 2:
+                raise GcpApiError("仅支持 16-bit PCM WAV 音频。")
+            rate = wf.getframerate()
+            channels = wf.getnchannels()
+            frames = wf.readframes(wf.getnframes())
+    except GcpApiError:
+        raise
+    except (wave.Error, EOFError, OSError) as exc:
+        raise GcpApiError(f"WAV 音频解析失败：{exc}") from None
     return frames, rate, channels
 
 

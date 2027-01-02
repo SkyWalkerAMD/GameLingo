@@ -47,20 +47,36 @@ class VoiceStudioDialog(tk.Toplevel):
         current_engine: str,
         on_play_preview: Callable[[bytes, int], None],
         on_apply_voice: Callable[[str, str, str, str], None],
+        on_voice_deleted: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.title("GameLingo 音色工坊 · 鸣濑白羽风定制 & 2,000+ 真人音色库")
         self._s = get_ui_scale(self)
-        self.geometry(f"{px(self._s, 860)}x{px(self._s, 640)}")
-        self.minsize(px(self._s, 760), px(self._s, 560))
+        screen_w = max(640, self.winfo_screenwidth())
+        screen_h = max(480, self.winfo_screenheight())
+        max_w = max(500, screen_w - 60)
+        max_h = max(400, screen_h - 80)
+        win_w = min(px(self._s, 860), max_w)
+        win_h = min(px(self._s, 640), max_h)
+        min_w = min(px(self._s, 760), win_w)
+        min_h = min(px(self._s, 560), win_h)
+        self.geometry(f"{win_w}x{win_h}")
+        self.minsize(min_w, min_h)
         self.configure(bg="#0b1120")
         self.transient(parent)  # type: ignore[arg-type]
 
         self._client = voices_client
         self._on_play_preview = on_play_preview
         self._on_apply_voice = on_apply_voice
+        self._on_voice_deleted = on_voice_deleted
         self._q: queue.Queue[tuple[str, object]] = queue.Queue()
         self._closed = False
+        self._poll_after_id: str | None = None
+        self._prompted_seq = 0
+        self._lib_seq = 0
+        self._audition_seq = 0
+        self._lib_next_page_token = ""
+        self._lib_last_query: tuple[str, str, str, str] = ("en-US", "female", "all", "")
         self._prompted_voices: dict[str, VoiceProfile] = {}
         self._library_voices: dict[str, VoiceProfile] = {}
 
@@ -86,8 +102,9 @@ class VoiceStudioDialog(tk.Toplevel):
         self.var_lib_search = tk.StringVar(value="")
 
         self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind("<Destroy>", self._on_destroy)
         self._build_ui()
-        self._apply_design_preset()
+        self._apply_design_preset(update_style=False)
         self._refresh_prompted_async()
         self._search_library_async()
         self._poll_q()
@@ -151,7 +168,7 @@ class VoiceStudioDialog(tk.Toplevel):
             width=30,
         )
         cb_pre.grid(row=0, column=1, sticky="w")
-        cb_pre.bind("<<ComboboxSelected>>", lambda _e: self._apply_design_preset())
+        cb_pre.bind("<<ComboboxSelected>>", lambda _e: self._apply_design_preset(update_style=True))
 
         meta = ttk.Frame(form, style="Card.TFrame")
         meta.grid(row=0, column=2, sticky="e")
@@ -245,10 +262,17 @@ class VoiceStudioDialog(tk.Toplevel):
         lbtns = ttk.Frame(parent, style="Card.TFrame")
         lbtns.pack(fill="x", pady=(6, 0))
         ttk.Button(lbtns, text="🎧 耳机试听选中音色", style="Accent.TButton", command=lambda: self._audition_selected(self.tv_lib)).pack(side="left", padx=(0, 6))
-        ttk.Button(lbtns, text="✓ 设为回队友音色", style="Primary.TButton", command=lambda: self._apply_selected(self.tv_lib, self._library_voices)).pack(side="left")
+        ttk.Button(lbtns, text="✓ 设为回队友音色", style="Primary.TButton", command=lambda: self._apply_selected(self.tv_lib, self._library_voices)).pack(side="left", padx=(0, 6))
+        self.btn_lib_more = ttk.Button(
+            lbtns,
+            text="加载更多",
+            command=self._load_more_library_async,
+            state="disabled",
+        )
+        self.btn_lib_more.pack(side="right")
         ttk.Label(lbtns, text="  预设音色支持 Live 亚秒直连，也可切 3.8 TTS 引擎增强语气。", style="Muted.TLabel").pack(side="left")
 
-    def _apply_design_preset(self) -> None:
+    def _apply_design_preset(self, *, update_style: bool = True) -> None:
         lbl = self.var_preset.get()
         preset = next((p for p in VOICE_DESIGN_PRESETS if p["label"] == lbl), VOICE_DESIGN_PRESETS[0])
         self.var_name.set(preset["display_name"])
@@ -256,7 +280,8 @@ class VoiceStudioDialog(tk.Toplevel):
         self.var_lang.set(preset["language_code"])
         self.txt_prompt.delete("1.0", "end")
         self.txt_prompt.insert("1.0", preset["prompt"])
-        self.var_style_text.set(preset["style"])
+        if update_style:
+            self.var_style_text.set(preset["style"])
 
     def _on_style_preset_changed(self) -> None:
         lbl = self.var_style_preset.get()
@@ -273,47 +298,67 @@ class VoiceStudioDialog(tk.Toplevel):
         return str(vals[0]) if vals else ""
 
     def _refresh_prompted_async(self) -> None:
+        self._prompted_seq += 1
+        seq = self._prompted_seq
         self.var_status.set("正在拉取你的定制声线...")
 
         def _work() -> None:
             try:
                 items = self._client.list_voices(voice_type="prompted", page_size=100)
-                self._q.put(("prompted_list", items))
-            except GcpApiError as exc:
-                self._q.put(("err", str(exc)))
+                self._q.put(("prompted_list", (seq, items)))
+            except Exception as exc:
+                self._q.put(("err_seq", ("prompted", seq, str(exc))))
 
         threading.Thread(target=_work, daemon=True).start()
 
-    def _search_library_async(self) -> None:
-        self.var_status.set("正在查询 2,000+ 真人扩展音色库...")
-        lang = self.var_lib_lang.get()
-        gender = self.var_lib_gender.get()
-        pitch = self.var_lib_pitch.get()
-        search = self.var_lib_search.get().strip()
+    def _search_library_async(self, *, append: bool = False) -> None:
+        self._lib_seq += 1
+        seq = self._lib_seq
+        if append:
+            page_token = self._lib_next_page_token
+            if not page_token:
+                return
+            lang, gender, pitch, search = self._lib_last_query
+            self.var_status.set("正在加载更多音色...")
+        else:
+            lang = self.var_lib_lang.get()
+            gender = self.var_lib_gender.get()
+            pitch = self.var_lib_pitch.get()
+            search = self.var_lib_search.get().strip()
+            self._lib_last_query = (lang, gender, pitch, search)
+            self._lib_next_page_token = ""
+            page_token = ""
+            self.var_status.set("正在查询 2,000+ 真人扩展音色库...")
+        if hasattr(self, "btn_lib_more"):
+            self.btn_lib_more.configure(state="disabled")
 
         def _work() -> None:
             try:
-                items = self._client.list_voices(
+                items, next_token = self._client.list_voices_page(
                     voice_type="prebuilt",
                     language_code=lang,
                     gender=gender,
                     pitch=pitch,
                     search=search,
                     page_size=120,
+                    page_token=page_token,
                 )
-                self._q.put(("lib_list", items))
-            except GcpApiError as exc:
-                self._q.put(("err", str(exc)))
+                self._q.put(("lib_list", (seq, append, items, next_token)))
+            except Exception as exc:
+                self._q.put(("err_seq", ("lib", seq, str(exc))))
 
         threading.Thread(target=_work, daemon=True).start()
+
+    def _load_more_library_async(self) -> None:
+        if not self._lib_next_page_token:
+            return
+        self._search_library_async(append=True)
 
     def _create_voice_async(self) -> None:
         name = self.var_name.get().strip()
         prompt = self.txt_prompt.get("1.0", "end").strip()
         gender = self.var_gender.get().strip()
         lang = self.var_lang.get().strip()
-        engine = _label_to_code(TTS_ENGINE_CHOICES, self.var_engine.get(), "auto")
-        model = resolve_tts_model(engine)
         self.btn_create.configure(state="disabled")
         self.var_status.set(f"正在生成定制声线「{name}」...")
 
@@ -326,10 +371,11 @@ class VoiceStudioDialog(tk.Toplevel):
                     language_code=lang,
                 )
                 self._q.put(("created", vp))
-                if vp.sample_wav_bytes:
+                if not self._closed and vp.sample_wav_bytes:
                     pcm, sr, _ch = extract_pcm_from_wav(vp.sample_wav_bytes)
-                    self._on_play_preview(pcm, sr)
-            except GcpApiError as exc:
+                    if not self._closed and pcm:
+                        self._on_play_preview(pcm, sr)
+            except Exception as exc:
                 self._q.put(("err", str(exc)))
             finally:
                 self._q.put(("enable_create", None))
@@ -341,6 +387,8 @@ class VoiceStudioDialog(tk.Toplevel):
         if not vid:
             messagebox.showinfo("提示", "请先在列表中选中一个音色。", parent=self)
             return
+        self._audition_seq += 1
+        seq = self._audition_seq
         text = self.var_sample_line.get().strip() or "Hey, two enemies pushing left side, watch behind you!"
         engine = _label_to_code(TTS_ENGINE_CHOICES, self.var_engine.get(), "auto")
         model = resolve_tts_model(engine)
@@ -355,11 +403,14 @@ class VoiceStudioDialog(tk.Toplevel):
                     model=model,
                     style=style,
                 )
+                if self._closed or seq != self._audition_seq:
+                    return
                 if pcm24k:
                     self._on_play_preview(pcm24k, 24000)
-                self._q.put(("status", f"试听完成：{vid}"))
-            except GcpApiError as exc:
-                self._q.put(("err", str(exc)))
+                if not self._closed and seq == self._audition_seq:
+                    self._q.put(("status_seq", ("audition", seq, f"试听完成：{vid}")))
+            except Exception as exc:
+                self._q.put(("err_seq", ("audition", seq, str(exc))))
 
         threading.Thread(target=_work, daemon=True).start()
 
@@ -387,25 +438,54 @@ class VoiceStudioDialog(tk.Toplevel):
             try:
                 self._client.delete_voice(vid)
                 self._q.put(("deleted", vid))
-            except GcpApiError as exc:
+            except Exception as exc:
                 self._q.put(("err", str(exc)))
 
         threading.Thread(target=_work, daemon=True).start()
 
     def _poll_q(self) -> None:
+        self._poll_after_id = None
         if self._closed:
+            return
+        try:
+            if not self.winfo_exists():
+                self._closed = True
+                return
+        except tk.TclError:
+            self._closed = True
             return
         try:
             while True:
                 kind, payload = self._q.get_nowait()
                 if kind == "status":
                     self.var_status.set(str(payload))
+                elif kind == "status_seq":
+                    scope, seq, msg = payload  # type: ignore[misc]
+                    if scope == "audition" and seq != self._audition_seq:
+                        continue
+                    self.var_status.set(str(msg))
                 elif kind == "err":
                     self.var_status.set(f"错误：{payload}")
+                elif kind == "err_seq":
+                    scope, seq, msg = payload  # type: ignore[misc]
+                    if scope == "prompted" and seq != self._prompted_seq:
+                        continue
+                    if scope == "lib":
+                        if seq != self._lib_seq:
+                            continue
+                        if hasattr(self, "btn_lib_more"):
+                            self.btn_lib_more.configure(
+                                state="normal" if self._lib_next_page_token else "disabled"
+                            )
+                    if scope == "audition" and seq != self._audition_seq:
+                        continue
+                    self.var_status.set(f"错误：{msg}")
                 elif kind == "enable_create":
                     self.btn_create.configure(state="normal")
                 elif kind == "prompted_list":
-                    items: list[VoiceProfile] = payload  # type: ignore[assignment]
+                    seq, items = payload  # type: ignore[misc]
+                    if seq != self._prompted_seq:
+                        continue
                     self._prompted_voices = {v.voice_id: v for v in items}
                     for row in self.tv_prompted.get_children():
                         self.tv_prompted.delete(row)
@@ -417,28 +497,69 @@ class VoiceStudioDialog(tk.Toplevel):
                         )
                     self.var_status.set(f"已加载 {len(items)} 个定制声线")
                 elif kind == "lib_list":
-                    items_l: list[VoiceProfile] = payload  # type: ignore[assignment]
-                    self._library_voices = {v.voice_id: v for v in items_l}
-                    for row in self.tv_lib.get_children():
-                        self.tv_lib.delete(row)
+                    seq, append, items_l, next_token = payload  # type: ignore[misc]
+                    if seq != self._lib_seq:
+                        continue
+                    if not append:
+                        self._library_voices = {}
+                        for row in self.tv_lib.get_children():
+                            self.tv_lib.delete(row)
                     for v in items_l:
-                        self.tv_lib.insert(
-                            "",
-                            "end",
-                            values=(v.voice_id, v.display_name, v.pitch, v.persona, v.description),
-                        )
-                    self.var_status.set(f"音色库匹配 {len(items_l)} 个真人音色")
+                        if v.voice_id not in self._library_voices:
+                            self._library_voices[v.voice_id] = v
+                            self.tv_lib.insert(
+                                "",
+                                "end",
+                                values=(v.voice_id, v.display_name, v.pitch, v.persona, v.description),
+                            )
+                    self._lib_next_page_token = next_token
+                    if hasattr(self, "btn_lib_more"):
+                        self.btn_lib_more.configure(state="normal" if next_token else "disabled")
+                    more_hint = "（可点加载更多）" if next_token else ""
+                    self.var_status.set(f"音色库已加载 {len(self._library_voices)} 个真人音色{more_hint}")
                 elif kind == "created":
                     vp: VoiceProfile = payload  # type: ignore[assignment]
                     self.var_status.set(f"✨ 已生成并试听：{vp.display_name} ({vp.voice_id})")
                     self._refresh_prompted_async()
                 elif kind == "deleted":
-                    self.var_status.set(f"已删除：{payload}")
+                    vid_del = str(payload)
+                    self.var_status.set(f"已删除：{vid_del}")
+                    if self._on_voice_deleted is not None:
+                        self._on_voice_deleted(vid_del)
                     self._refresh_prompted_async()
         except queue.Empty:
             pass
-        self.after(40, self._poll_q)
+        if not self._closed:
+            try:
+                self._poll_after_id = self.after(40, self._poll_q)
+            except tk.TclError:
+                self._closed = True
+
+    def _cancel_poll(self) -> None:
+        after_id = self._poll_after_id
+        self._poll_after_id = None
+        if after_id is not None:
+            try:
+                self.after_cancel(after_id)
+            except tk.TclError:
+                pass
+
+    def _on_destroy(self, event: tk.Event) -> None:
+        if event.widget is not self:
+            return
+        self._closed = True
+        self._cancel_poll()
+
+    def close(self) -> None:
+        self._close()
 
     def _close(self) -> None:
+        if self._closed:
+            return
         self._closed = True
-        self.destroy()
+        self._cancel_poll()
+        try:
+            if self.winfo_exists():
+                self.destroy()
+        except tk.TclError:
+            pass

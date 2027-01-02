@@ -2,15 +2,31 @@
 
 from __future__ import annotations
 
+import datetime
 import json
+import math
 import os
 import re
+import shutil
 import sys
+import tempfile
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 CONFIG_FILENAME = "config.local.json"
+_LAST_CONFIG_WARNING: str = ""
+
+_VALID_PTT_MODES = frozenset({"toggle", "hold", "open_mic"})
+_VALID_HOTKEY_SCOPES = frozenset({"speak_only", "all_voice"})
+_VALID_SPEAK_SOURCE_MODES = frozenset({"auto_zh_ja_en", "zh_only"})
+_VALID_SPEAK_VOICE_ENGINES = frozenset({"auto", "tts_38_lite", "tts_38_flash"})
+
+
+def last_config_load_warning() -> str:
+    """Return the warning recorded during the most recent load_config() call, if any."""
+    return _LAST_CONFIG_WARNING
 
 GAME_PRESETS: dict[str, list[str]] = {
     "通用 (Generic)": [
@@ -415,45 +431,251 @@ class AppConfig:
         return merged[:500]
 
 
+def _coerce_str(value: Any, default: str, *, strip: bool = False, non_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        return default
+    out = value.strip() if strip else value
+    if non_empty and not out.strip():
+        return default
+    return out
+
+
+def _coerce_bool(value: Any, default: bool) -> bool:
+    return value if isinstance(value, bool) else default
+
+
+def _coerce_float(value: Any, default: float, lo: float, hi: float) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return max(lo, min(hi, num))
+
+
+def _coerce_int(value: Any, default: int, lo: int, hi: int) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return max(lo, min(hi, int(round(num))))
+
+
+def _coerce_optional_int(value: Any, lo: int = -32768, hi: int = 32768) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return max(lo, min(hi, int(round(num))))
+
+
+def _coerce_enum(value: Any, allowed: frozenset[str], default: str) -> str:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if cleaned in allowed:
+            return cleaned
+    return default
+
+
+def _backup_corrupt_config(target: Path, reason: str) -> str:
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    bak_path = target.with_name(f"{target.name}.corrupt.{ts}.bak")
+    counter = 1
+    while bak_path.exists():
+        bak_path = target.with_name(f"{target.name}.corrupt.{ts}.{counter}.bak")
+        counter += 1
+    try:
+        shutil.copy2(target, bak_path)
+        return f"配置文件 {target.name} 损坏（{reason}），已备份至 {bak_path.name} 并恢复默认配置。"
+    except OSError:
+        try:
+            target.replace(bak_path)
+            return f"配置文件 {target.name} 损坏（{reason}），已移至备份 {bak_path.name} 并恢复默认配置。"
+        except OSError as bak_exc:
+            return f"配置文件 {target.name} 损坏（{reason}），尝试备份失败（{bak_exc}），已恢复默认配置。"
+
+
 def load_config(path: Path | None = None) -> AppConfig:
-    """Load config.local.json if present, ignoring unknown keys safely."""
+    """Load config.local.json safely with backup-on-corrupt, type coercion, and range clamping."""
+    global _LAST_CONFIG_WARNING
+    _LAST_CONFIG_WARNING = ""
     target = path or get_config_path()
     if not target.exists():
         return AppConfig()
     try:
-        raw: dict[str, Any] = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        raw: Any = json.loads(target.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        _LAST_CONFIG_WARNING = _backup_corrupt_config(target, f"解析失败: {exc}")
         return AppConfig()
 
+    if not isinstance(raw, dict):
+        _LAST_CONFIG_WARNING = _backup_corrupt_config(target, f"根节点应为对象而非 {type(raw).__name__}")
+        return AppConfig()
+
+    defaults = AppConfig()
     cfg = AppConfig()
-    valid_fields = cfg.__dataclass_fields__
-    for key, value in raw.items():
-        if key in valid_fields:
-            setattr(cfg, key, value)
+
     # The Live model is locked to gemini-live-1: migrate configs saved by older versions.
     cfg.backend = "gemini_live_1"
-    if str(cfg.gemini_voice_name).strip().lower() == "replicate":
+    cfg.gcp_api_key = _coerce_str(raw.get("gcp_api_key"), defaults.gcp_api_key)
+    cfg.gemini_api_key = _coerce_str(raw.get("gemini_api_key"), defaults.gemini_api_key)
+    cfg.gemini_voice_name = _coerce_str(
+        raw.get("gemini_voice_name"), defaults.gemini_voice_name, strip=True, non_empty=True
+    )
+    cfg.gemini_voice_label = _coerce_str(raw.get("gemini_voice_label"), defaults.gemini_voice_label)
+    if cfg.gemini_voice_name.lower() == "replicate":
         cfg.gemini_voice_name = "Achird"
         cfg.gemini_voice_label = ""
-    # Normalize glossary_packs to known pack codes (preserving [] if the user unchecked all)
-    if isinstance(cfg.glossary_packs, list):
+    cfg.speak_voice_engine = _coerce_enum(
+        raw.get("speak_voice_engine"), _VALID_SPEAK_VOICE_ENGINES, defaults.speak_voice_engine
+    )
+    cfg.speak_voice_style = _coerce_str(raw.get("speak_voice_style"), defaults.speak_voice_style)
+    cfg.stt_model = _coerce_str(raw.get("stt_model"), defaults.stt_model, strip=True, non_empty=True)
+    cfg.preset_name = _coerce_str(raw.get("preset_name"), defaults.preset_name, non_empty=True)
+
+    # Normalize glossary_packs to known unique pack codes (preserving explicit [] if unchecked all).
+    raw_packs = raw.get("glossary_packs")
+    if isinstance(raw_packs, list):
         valid_packs = set(GAME_TERM_PACKS)
-        cfg.glossary_packs = [p for p in cfg.glossary_packs if isinstance(p, str) and p in valid_packs]
+        seen_packs: set[str] = set()
+        normalized_packs: list[str] = []
+        for item in raw_packs:
+            if isinstance(item, str) and item in valid_packs and item not in seen_packs:
+                seen_packs.add(item)
+                normalized_packs.append(item)
+        cfg.glossary_packs = normalized_packs
     else:
         cfg.glossary_packs = list(DEFAULT_GLOSSARY_PACKS)
-    if not isinstance(cfg.custom_phrases, list):
+
+    raw_phrases = raw.get("custom_phrases")
+    if isinstance(raw_phrases, list):
+        cfg.custom_phrases = [
+            item.strip() for item in raw_phrases if isinstance(item, str) and item.strip()
+        ]
+    else:
         cfg.custom_phrases = []
+
+    # Incoming listen settings
+    cfg.listen_source_lang = _coerce_str(
+        raw.get("listen_source_lang"), defaults.listen_source_lang, strip=True, non_empty=True
+    )
+    cfg.listen_target_lang = _coerce_str(
+        raw.get("listen_target_lang"), defaults.listen_target_lang, strip=True, non_empty=True
+    )
+    cfg.loopback_device_name = _coerce_str(raw.get("loopback_device_name"), defaults.loopback_device_name)
+    cfg.listen_speak_enabled = _coerce_bool(raw.get("listen_speak_enabled"), defaults.listen_speak_enabled)
+    cfg.listen_output_device_name = _coerce_str(
+        raw.get("listen_output_device_name"), defaults.listen_output_device_name
+    )
+    cfg.listen_volume = _coerce_float(raw.get("listen_volume"), defaults.listen_volume, 0.1, 2.0)
+    cfg.neural_vad_enabled = _coerce_bool(raw.get("neural_vad_enabled"), defaults.neural_vad_enabled)
+    cfg.listen_speech_prob = _coerce_float(
+        raw.get("listen_speech_prob"), defaults.listen_speech_prob, 0.10, 0.95
+    )
+    cfg.vad_threshold = _coerce_float(raw.get("vad_threshold"), defaults.vad_threshold, 0.001, 0.5)
+    cfg.silence_ms = _coerce_int(raw.get("silence_ms"), defaults.silence_ms, 250, 2000)
+    cfg.max_utterance_s = _coerce_float(raw.get("max_utterance_s"), defaults.max_utterance_s, 2.0, 60.0)
+    cfg.min_speech_ms = _coerce_int(raw.get("min_speech_ms"), defaults.min_speech_ms, 50, 2000)
+
+    # Outgoing speak settings
+    cfg.speak_source_lang = _coerce_str(
+        raw.get("speak_source_lang"), defaults.speak_source_lang, strip=True, non_empty=True
+    )
+    cfg.speak_source_mode = _coerce_enum(
+        raw.get("speak_source_mode"), _VALID_SPEAK_SOURCE_MODES, defaults.speak_source_mode
+    )
+    cfg.speak_target_lang = _coerce_str(
+        raw.get("speak_target_lang"), defaults.speak_target_lang, strip=True, non_empty=True
+    )
+    cfg.mic_device_name = _coerce_str(raw.get("mic_device_name"), defaults.mic_device_name)
+    cfg.tts_output_device_name = _coerce_str(
+        raw.get("tts_output_device_name"), defaults.tts_output_device_name
+    )
+    cfg.ptt_key = _coerce_str(raw.get("ptt_key"), defaults.ptt_key, strip=True, non_empty=True)
+    cfg.ptt_mode = _coerce_enum(raw.get("ptt_mode"), _VALID_PTT_MODES, defaults.ptt_mode)
+    cfg.hotkey_scope = _coerce_enum(raw.get("hotkey_scope"), _VALID_HOTKEY_SCOPES, defaults.hotkey_scope)
+    cfg.hotkey_beep = _coerce_bool(raw.get("hotkey_beep"), defaults.hotkey_beep)
+    cfg.mic_speech_prob = _coerce_float(raw.get("mic_speech_prob"), defaults.mic_speech_prob, 0.10, 0.95)
+    cfg.mic_vad_threshold = _coerce_float(
+        raw.get("mic_vad_threshold"), defaults.mic_vad_threshold, 0.001, 0.5
+    )
+    cfg.mic_silence_ms = _coerce_int(raw.get("mic_silence_ms"), defaults.mic_silence_ms, 250, 2000)
+    cfg.speak_duck_during_listen = _coerce_bool(
+        raw.get("speak_duck_during_listen"), defaults.speak_duck_during_listen
+    )
+    cfg.tts_voice_name = _coerce_str(
+        raw.get("tts_voice_name"), defaults.tts_voice_name, strip=True, non_empty=True
+    )
+    cfg.tts_speaking_rate = _coerce_float(
+        raw.get("tts_speaking_rate"), defaults.tts_speaking_rate, 0.25, 4.0
+    )
+
+    # Subtitle overlay settings
+    cfg.overlay_enabled = _coerce_bool(raw.get("overlay_enabled"), defaults.overlay_enabled)
+    cfg.overlay_click_through = _coerce_bool(
+        raw.get("overlay_click_through"), defaults.overlay_click_through
+    )
+    cfg.overlay_show_original = _coerce_bool(
+        raw.get("overlay_show_original"), defaults.overlay_show_original
+    )
+    cfg.overlay_opacity = _coerce_float(raw.get("overlay_opacity"), defaults.overlay_opacity, 0.25, 1.0)
+    cfg.overlay_font_size = _coerce_int(raw.get("overlay_font_size"), defaults.overlay_font_size, 11, 32)
+    cfg.overlay_max_lines = _coerce_int(raw.get("overlay_max_lines"), defaults.overlay_max_lines, 1, 8)
+    cfg.overlay_auto_clear_s = _coerce_int(
+        raw.get("overlay_auto_clear_s"), defaults.overlay_auto_clear_s, 0, 300
+    )
+    cfg.overlay_x = _coerce_optional_int(raw.get("overlay_x"))
+    cfg.overlay_y = _coerce_optional_int(raw.get("overlay_y"))
+
     return cfg
 
 
 def save_config(cfg: AppConfig, path: Path | None = None) -> Path:
-    """Persist configuration atomically to config.local.json."""
+    """Persist configuration atomically to config.local.json without leaving stray temp files."""
     target = path or get_config_path()
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_suffix(".tmp")
-    tmp_path.write_text(
-        json.dumps(asdict(cfg), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    tmp_path.replace(target)
-    return target
+    payload = json.dumps(asdict(cfg), ensure_ascii=False, indent=2) + "\n"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            dir=str(target.parent),
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        last_err: OSError | None = None
+        for attempt in range(3):
+            try:
+                os.replace(tmp_path, target)
+                tmp_path = None
+                return target
+            except OSError as exc:
+                last_err = exc
+                if attempt < 2:
+                    time.sleep(0.05)
+        assert last_err is not None
+        raise last_err
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise

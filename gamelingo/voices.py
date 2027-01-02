@@ -14,9 +14,12 @@ Security notes:
 from __future__ import annotations
 
 import base64
+import binascii
 import json
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable
+from urllib.parse import quote
 
 import requests
 
@@ -217,15 +220,34 @@ def parse_sse_audio_delta(raw_line: str) -> bytes:
         obj = json.loads(payload)
     except json.JSONDecodeError:
         return b""
-    if "error" in obj:
+    if not isinstance(obj, dict):
+        return b""
+    if obj.get("error"):
         raise GcpApiError(str(obj["error"]))
     et = obj.get("event_type") or obj.get("eventType")
+    interaction_obj = obj.get("interaction")
+    status = obj.get("status")
+    if status is None and isinstance(interaction_obj, dict):
+        status = interaction_obj.get("status")
+    if et in ("interaction.status_update", "interaction.completed", "error") and status == "failed":
+        detail = (
+            obj.get("message")
+            or obj.get("status_message")
+            or (interaction_obj.get("error") if isinstance(interaction_obj, dict) else None)
+            or "Gemini 3.8 TTS 合成失败 (status=failed)"
+        )
+        raise GcpApiError(str(detail))
     if et != "step.delta":
         return b""
     delta = obj.get("delta")
     if isinstance(delta, dict) and delta.get("type") == "audio" and delta.get("data"):
-        raw = base64.b64decode(str(delta["data"]))
-        return _strip_leading_zero_pcm(raw)
+        try:
+            raw = base64.b64decode(str(delta["data"]))
+        except (ValueError, binascii.Error):
+            return b""
+        raw = _strip_leading_zero_pcm(raw)
+        even_len = len(raw) & ~1
+        return raw[:even_len] if even_len else b""
     return b""
 
 
@@ -233,12 +255,38 @@ class GeminiVoicesClient:
     """REST client for Gemini Voices API and streaming Gemini 3.8 TTS."""
 
     def __init__(self, api_key: str, timeout_s: float = 25.0) -> None:
-        self._api_key = api_key.strip()
+        self._api_key = (api_key or "").strip()
         self._timeout_s = timeout_s
-        self._session = requests.Session()
+        self._local = threading.local()
+        self._sessions_lock = threading.Lock()
+        self._all_sessions: list[requests.Session] = []
+        self._session_gen = 0
+
+    @property
+    def _session(self) -> requests.Session:
+        sess = getattr(self._local, "session", None)
+        gen = getattr(self._local, "session_gen", -1)
+        if sess is None or gen != self._session_gen:
+            sess = requests.Session()
+            self._local.session = sess
+            self._local.session_gen = self._session_gen
+            with self._sessions_lock:
+                self._all_sessions.append(sess)
+        return sess
+
+    def close(self) -> None:
+        with self._sessions_lock:
+            self._session_gen += 1
+            sessions = list(self._all_sessions)
+            self._all_sessions.clear()
+        for sess in sessions:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
     def set_api_key(self, api_key: str) -> None:
-        self._api_key = api_key.strip()
+        self._api_key = (api_key or "").strip()
 
     def _headers(self, *, json_body: bool = False) -> dict[str, str]:
         if not self._api_key:
@@ -251,13 +299,19 @@ class GeminiVoicesClient:
     def _raise_http_error(self, resp: requests.Response, action: str) -> None:
         try:
             body = resp.json()
-            detail = body.get("error", {}).get("message", resp.text)
+            if isinstance(body, dict) and isinstance(body.get("error"), dict):
+                detail = body["error"].get("message") or resp.text
+            elif isinstance(body, dict) and body.get("error"):
+                detail = body["error"]
+            else:
+                detail = resp.text
         except Exception:
             detail = resp.text
-        safe = redact_secret(f"{action} HTTP {resp.status_code}: {detail}", self._api_key)
+        detail_s = str(detail)[:300]
+        safe = redact_secret(f"{action} HTTP {resp.status_code}: {detail_s}", self._api_key)
         raise GcpApiError(safe)
 
-    def list_voices(
+    def list_voices_page(
         self,
         *,
         voice_type: str = "prebuilt",
@@ -266,7 +320,8 @@ class GeminiVoicesClient:
         pitch: str = "",
         search: str = "",
         page_size: int = 80,
-    ) -> list[VoiceProfile]:
+        page_token: str = "",
+    ) -> tuple[list[VoiceProfile], str]:
         params: dict[str, Any] = {"page_size": max(1, min(500, int(page_size)))}
         if voice_type:
             params["type"] = voice_type
@@ -278,21 +333,50 @@ class GeminiVoicesClient:
             params["pitch"] = pitch
         if search.strip():
             params["search"] = search.strip()
+        if (page_token or "").strip():
+            params["page_token"] = page_token.strip()
 
         try:
             resp = self._session.get(
                 VOICES_URL,
                 headers=self._headers(),
                 params=params,
-                timeout=self._timeout_s,
+                timeout=(5.0, self._timeout_s),
             )
         except requests.RequestException as exc:
-            raise GcpApiError(redact_secret(f"获取音色库失败：{exc}", self._api_key)) from exc
+            raise GcpApiError(redact_secret(f"获取音色库失败：{exc}", self._api_key)) from None
 
         if resp.status_code != 200:
             self._raise_http_error(resp, "音色库查询")
-        data = resp.json()
-        return [_parse_voice_item(v) for v in (data.get("voices") or []) if isinstance(v, dict)]
+        try:
+            data = resp.json()
+        except ValueError:
+            raise GcpApiError("音色库查询返回了非 JSON 响应。") from None
+        if not isinstance(data, dict):
+            raise GcpApiError("音色库查询返回了异常响应格式。")
+        voices = [_parse_voice_item(v) for v in (data.get("voices") or []) if isinstance(v, dict)]
+        next_token = str(data.get("nextPageToken") or data.get("next_page_token") or "").strip()
+        return voices, next_token
+
+    def list_voices(
+        self,
+        *,
+        voice_type: str = "prebuilt",
+        language_code: str = "",
+        gender: str = "",
+        pitch: str = "",
+        search: str = "",
+        page_size: int = 80,
+    ) -> list[VoiceProfile]:
+        voices, _next_token = self.list_voices_page(
+            voice_type=voice_type,
+            language_code=language_code,
+            gender=gender,
+            pitch=pitch,
+            search=search,
+            page_size=page_size,
+        )
+        return voices
 
     def create_designed_voice(
         self,
@@ -325,27 +409,36 @@ class GeminiVoicesClient:
                 VOICES_URL,
                 headers=self._headers(json_body=True),
                 json=payload,
-                timeout=45.0,
+                timeout=(5.0, 45.0),
             )
         except requests.RequestException as exc:
-            raise GcpApiError(redact_secret(f"创建定制声线失败：{exc}", self._api_key)) from exc
+            raise GcpApiError(redact_secret(f"创建定制声线失败：{exc}", self._api_key)) from None
 
         if resp.status_code not in (200, 201):
             self._raise_http_error(resp, "Voice Design 创建")
-        return _parse_voice_item(resp.json())
+        try:
+            data = resp.json()
+        except ValueError:
+            raise GcpApiError("Voice Design 创建返回了非 JSON 响应。") from None
+        if not isinstance(data, dict):
+            raise GcpApiError("Voice Design 创建返回了异常响应格式。")
+        return _parse_voice_item(data)
 
     def delete_voice(self, voice_id: str) -> None:
-        vid = voice_id.strip()
+        vid = (voice_id or "").strip()
+        if vid.startswith("voices/"):
+            vid = vid[len("voices/") :].strip()
         if not vid:
             return
+        encoded_vid = quote(vid, safe="")
         try:
             resp = self._session.delete(
-                f"{VOICES_URL}/{vid}",
+                f"{VOICES_URL}/{encoded_vid}",
                 headers=self._headers(),
-                timeout=self._timeout_s,
+                timeout=(5.0, self._timeout_s),
             )
         except requests.RequestException as exc:
-            raise GcpApiError(redact_secret(f"删除音色失败：{exc}", self._api_key)) from exc
+            raise GcpApiError(redact_secret(f"删除音色失败：{exc}", self._api_key)) from None
         if resp.status_code not in (200, 204):
             self._raise_http_error(resp, "删除音色")
 
@@ -377,7 +470,7 @@ class GeminiVoicesClient:
                 headers=self._headers(json_body=True),
                 json=payload,
                 stream=True,
-                timeout=self._timeout_s,
+                timeout=(5.0, self._timeout_s),
             ) as resp:
                 if resp.status_code != 200:
                     self._raise_http_error(resp, "Gemini 3.8 TTS 流式合成")
@@ -387,15 +480,21 @@ class GeminiVoicesClient:
                     try:
                         chunk = parse_sse_audio_delta(line)
                     except GcpApiError as exc:
-                        raise GcpApiError(redact_secret(str(exc), self._api_key)) from exc
+                        raise GcpApiError(redact_secret(str(exc), self._api_key)) from None
                     if chunk:
                         collected.extend(chunk)
                         if on_chunk is not None:
                             on_chunk(chunk)
         except GcpApiError:
             raise
+        except UnicodeDecodeError as exc:
+            raise GcpApiError(
+                redact_secret(f"Gemini 3.8 TTS 响应解码失败：{exc}", self._api_key)
+            ) from None
         except requests.RequestException as exc:
-            raise GcpApiError(redact_secret(f"Gemini 3.8 TTS 网络错误：{exc}", self._api_key)) from exc
+            raise GcpApiError(
+                redact_secret(f"Gemini 3.8 TTS 网络错误：{exc}", self._api_key)
+            ) from None
         finally:
             if on_done is not None:
                 on_done()

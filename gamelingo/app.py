@@ -1,8 +1,9 @@
-"""Main dark desktop control panel GUI for GameLingo (v0.9.0: Voice Studio + Shiroha Voice Design + Dual Silero AI VAD)."""
+"""Main dark desktop control panel GUI for GameLingo (v0.17.0: Stability, Voice Studio & Dual Silero AI VAD)."""
 
 from __future__ import annotations
 
 import datetime
+import math
 import queue
 import threading
 import tkinter as tk
@@ -39,16 +40,22 @@ from .config import (
     TARGET_LANGUAGES,
     AppConfig,
     format_custom_phrases,
+    last_config_load_warning,
     load_config,
     parse_custom_phrases,
     save_config,
 )
 from .gcp_client import GcpApiError
-from .gemini_live_client import GeminiLiveClient, PersistentLiveSession, guess_lang_from_text
+from .gemini_live_client import (
+    MAX_GLOSSARY_PHRASES,
+    GeminiLiveClient,
+    PersistentLiveSession,
+    guess_lang_from_text,
+)
 from .hotkey import GlobalHotkeyWatcher, capture_next_pressed_key, is_running_as_admin
 from .overlay import SubtitleOverlay
 from .ui_scale import enable_windows_dpi_awareness, get_ui_scale, px, short_device_name
-from .vad import try_create_silero_detector
+from .vad import last_silero_load_error, try_create_silero_detector
 from .voice_studio import VoiceStudioDialog
 from .voices import (
     GeminiVoicesClient,
@@ -59,6 +66,28 @@ from .voices import (
 
 # The Live model is locked to gemini-live-1 (best Chinese accuracy + zh/ja/en relay rules).
 LOCKED_LIVE_MODEL = "gemini-live-1"
+MAX_LOG_LINES = 800
+_UI_QUEUE_MAX_BATCH = 64
+
+
+def _safe_int(var: tk.Variable, default: int, lo: int, hi: int) -> int:
+    try:
+        val = float(var.get())
+    except (tk.TclError, TypeError, ValueError):
+        return default
+    if not math.isfinite(val):
+        return default
+    return max(lo, min(hi, int(round(val))))
+
+
+def _safe_float(var: tk.Variable, default: float, lo: float, hi: float) -> float:
+    try:
+        val = float(var.get())
+    except (tk.TclError, TypeError, ValueError):
+        return default
+    if not math.isfinite(val):
+        return default
+    return max(lo, min(hi, val))
 
 
 def _label_to_code(pairs: list[tuple[str, str]], label: str, fallback: str) -> str:
@@ -175,7 +204,7 @@ class GameLingoApp:
         self._voice_options: list[tuple[str, str]] = list(GEMINI_LIVE_VOICES)
         self._ensure_voice_option(self.cfg.gemini_voice_name, self.cfg.gemini_voice_label)
         self._voice_studio: VoiceStudioDialog | None = None
-        self._speak_tts_queue: queue.Queue[str | None] = queue.Queue()
+        self._speak_tts_queue: queue.Queue[tuple[str, str, str, str] | None] = queue.Queue()
         self._speak_tts_thread = threading.Thread(
             target=self._speak_tts_worker_loop, name="GameLingo-38TTS", daemon=True
         )
@@ -207,7 +236,13 @@ class GameLingoApp:
         self._speaking_armed = False  # Speak subsystem enabled / persistent session ready
         self._speaking_active = False  # Actively transmitting mic audio (Toggle ON / Hold down / OpenMic)
         self._detecting_key = False
+        self._key_detect_stop = threading.Event()
         self._shutting_down = False
+        self._last_listen_pct: int = -1
+        self._last_mic_pct: int = -1
+        self._testing_api = False
+        self._testing_listen_voice = False
+        self._testing_tts = False
 
         self._listen_vad_detector = try_create_silero_detector()
         self._mic_vad_detector = try_create_silero_detector()
@@ -243,6 +278,7 @@ class GameLingoApp:
             mode=self.cfg.ptt_mode,
             on_activate=lambda: self._ui_queue.put(("hotkey_activate", None)),
             on_deactivate=lambda: self._ui_queue.put(("hotkey_deactivate", None)),
+            on_error=lambda msg: self._ui_queue.put(("log", f"[热键错误] {msg}")),
         )
 
         self.root = tk.Tk()
@@ -275,9 +311,8 @@ class GameLingoApp:
             y=self.cfg.overlay_y,
             on_position_change=self._on_overlay_moved,
             ui_scale=self._ui_scale,
+            visible=self.cfg.overlay_enabled,
         )
-        if not self.cfg.overlay_enabled:
-            self.overlay.set_visible(False)
 
         self._refresh_devices(force_reinit=False)
         self._apply_listen_audio_output()
@@ -285,12 +320,19 @@ class GameLingoApp:
         self._sync_vad_scales()
         self._hotkey_watcher.start()
         self._poll_ui_queue()
+        cfg_warn = last_config_load_warning()
+        if cfg_warn:
+            self._log(f"[配置告警] {cfg_warn}")
         if self._neural_vad_ready and self.var_neural_vad.get():
             self._log(f"就绪：v{__version__} 已启用 AI 人声过滤（Silero VAD）。在「设置」页可调整设备、热键与音色。")
         elif self._neural_vad_ready:
             self._log(f"就绪：v{__version__} 当前处于音量阈值模式（可在「设置」页勾选「AI 人声过滤」）。")
         else:
-            self._log(f"就绪：v{__version__} 未加载 ONNX 人声模型，已自动回退至音量阈值模式。")
+            vad_err = last_silero_load_error()
+            if vad_err:
+                self._log(f"就绪：v{__version__} 未加载 ONNX 人声模型（{vad_err}），已自动回退至音量阈值模式。")
+            else:
+                self._log(f"就绪：v{__version__} 未加载 ONNX 人声模型，已自动回退至音量阈值模式。")
         if not is_running_as_admin():
             self._log("提示：如在反作弊/管理员权限游戏内全局热键不响应，右键以管理员身份运行 GameLingo 即可。")
 
@@ -397,7 +439,7 @@ class GameLingoApp:
         self.var_output = tk.StringVar(value=self.cfg.tts_output_device_name)
         self.var_speak_mode = tk.StringVar(value=_code_to_label(SPEAK_MODES, self.cfg.ptt_mode))
         self.var_hotkey_scope = tk.StringVar(value=_code_to_label(HOTKEY_SCOPES, self.cfg.hotkey_scope))
-        init_key = self.cfg.ptt_key if self.cfg.ptt_key in PTT_KEYS else "T"
+        init_key = (self.cfg.ptt_key or "").strip() or "T"
         self.var_ptt_key = tk.StringVar(value=init_key)
         self.var_hotkey_beep = tk.BooleanVar(value=self.cfg.hotkey_beep)
         self.var_mic_prob = tk.DoubleVar(value=self.cfg.mic_speech_prob)
@@ -570,7 +612,8 @@ class GameLingoApp:
         ttk.Button(bar, text="保存配置", style="Accent.TButton", command=self._save_from_ui).pack(side="left")
         self.btn_refresh = ttk.Button(bar, text="刷新音频设备", command=lambda: self._refresh_devices(force_reinit=True))
         self.btn_refresh.pack(side="left", padx=(P(8), 0))
-        ttk.Button(bar, text="一键测试 Gemini Live", command=self._run_api_self_test).pack(side="left", padx=(P(8), 0))
+        self.btn_api_test = ttk.Button(bar, text="一键测试 Gemini Live", command=self._run_api_self_test)
+        self.btn_api_test.pack(side="left", padx=(P(8), 0))
         ttk.Label(bar, text="关闭程序时自动保存", style="Muted.TLabel").pack(side="right")
 
         # Credentials & model
@@ -607,12 +650,20 @@ class GameLingoApp:
         ttk.Label(listen_card, text="回环设备", style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=(0, P(10)), **rp)
         self.cb_loopback = ttk.Combobox(listen_card, textvariable=self.var_loopback, state="readonly")
         self.cb_loopback.grid(row=0, column=1, sticky="ew", **rp)
-        self.cb_loopback.bind("<<ComboboxSelected>>", lambda _e: self._apply_listen_audio_output())
+        self.cb_loopback.bind("<<ComboboxSelected>>", lambda _e: self._on_listen_runtime_option_changed())
 
         ttk.Label(listen_card, text="译成", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=(0, P(10)), **rp)
         tgt_row = ttk.Frame(listen_card, style="Card.TFrame")
         tgt_row.grid(row=1, column=1, sticky="ew", **rp)
-        ttk.Combobox(tgt_row, textvariable=self.var_listen_tgt, values=[x[0] for x in TARGET_LANGUAGES], state="readonly", width=16).pack(side="left")
+        self.cb_listen_tgt = ttk.Combobox(
+            tgt_row,
+            textvariable=self.var_listen_tgt,
+            values=[x[0] for x in TARGET_LANGUAGES],
+            state="readonly",
+            width=16,
+        )
+        self.cb_listen_tgt.pack(side="left")
+        self.cb_listen_tgt.bind("<<ComboboxSelected>>", lambda _e: self._on_listen_runtime_option_changed())
         ttk.Label(tgt_row, text="70+ 语言自动识别", style="Muted.TLabel").pack(side="left", padx=(P(10), 0))
 
         ttk.Label(listen_card, text="语音播报", style="Card.TLabel").grid(row=2, column=0, sticky="w", padx=(0, P(10)), **rp)
@@ -657,7 +708,7 @@ class GameLingoApp:
         ttk.Label(speak_card, text="真实麦克风", style="Card.TLabel").grid(row=0, column=0, sticky="w", padx=(0, P(10)), **rp)
         self.cb_mic = ttk.Combobox(speak_card, textvariable=self.var_mic, state="readonly")
         self.cb_mic.grid(row=0, column=1, sticky="ew", **rp)
-        self.cb_mic.bind("<<ComboboxSelected>>", lambda _e: self._apply_speak_controls_live(restart_if_active=False))
+        self.cb_mic.bind("<<ComboboxSelected>>", lambda _e: self._apply_speak_controls_live(restart_if_active=True))
 
         ttk.Label(speak_card, text="送入虚拟线", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=(0, P(10)), **rp)
         self.cb_output = ttk.Combobox(speak_card, textvariable=self.var_output, state="readonly")
@@ -677,7 +728,11 @@ class GameLingoApp:
         ttk.Label(speak_card, text="热键 / 范围", style="Card.TLabel").grid(row=3, column=0, sticky="w", padx=(0, P(10)), **rp)
         hk_row = ttk.Frame(speak_card, style="Card.TFrame")
         hk_row.grid(row=3, column=1, sticky="ew", **rp)
-        self.cb_ptt_key = ttk.Combobox(hk_row, textvariable=self.var_ptt_key, values=PTT_KEYS, state="readonly", width=8)
+        ptt_values = list(PTT_KEYS)
+        cur_ptt_key = self.var_ptt_key.get().strip()
+        if cur_ptt_key and cur_ptt_key not in ptt_values:
+            ptt_values.append(cur_ptt_key)
+        self.cb_ptt_key = ttk.Combobox(hk_row, textvariable=self.var_ptt_key, values=ptt_values, state="readonly", width=8)
         self.cb_ptt_key.pack(side="left")
         self.cb_ptt_key.bind("<<ComboboxSelected>>", lambda _e: self._apply_speak_controls_live(restart_if_active=False))
         self.cb_scope = ttk.Combobox(
@@ -705,7 +760,15 @@ class GameLingoApp:
         ttk.Label(speak_card, text="译成 / 音色", style="Card.TLabel").grid(row=5, column=0, sticky="w", padx=(0, P(10)), **rp)
         out_row = ttk.Frame(speak_card, style="Card.TFrame")
         out_row.grid(row=5, column=1, sticky="ew", **rp)
-        ttk.Combobox(out_row, textvariable=self.var_speak_tgt, values=[x[0] for x in TARGET_LANGUAGES], state="readonly", width=10).pack(side="left")
+        self.cb_speak_tgt = ttk.Combobox(
+            out_row,
+            textvariable=self.var_speak_tgt,
+            values=[x[0] for x in TARGET_LANGUAGES],
+            state="readonly",
+            width=10,
+        )
+        self.cb_speak_tgt.pack(side="left")
+        self.cb_speak_tgt.bind("<<ComboboxSelected>>", lambda _e: self._apply_speak_controls_live(restart_if_active=True))
         self.cb_voice = ttk.Combobox(
             out_row,
             textvariable=self.var_voice,
@@ -796,8 +859,10 @@ class GameLingoApp:
         row_test.pack(fill="x", pady=(P(10), 0))
         ttk.Label(row_test, text="测试文本", style="Card.TLabel").pack(side="left", padx=(0, P(8)))
         ttk.Entry(row_test, textvariable=self.var_test_text).pack(side="left", fill="x", expand=True, padx=(0, P(8)))
-        ttk.Button(row_test, text="测回队友（虚拟麦）", command=self._run_tts_test).pack(side="right")
-        ttk.Button(row_test, text="测耳机中文播报", command=self._run_listen_voice_test).pack(side="right", padx=(0, P(8)))
+        self.btn_tts_test = ttk.Button(row_test, text="测回队友（虚拟麦）", command=self._run_tts_test)
+        self.btn_tts_test.pack(side="right")
+        self.btn_listen_test = ttk.Button(row_test, text="测耳机中文播报", command=self._run_listen_voice_test)
+        self.btn_listen_test.pack(side="right", padx=(0, P(8)))
 
     def _refresh_status_cards(self) -> None:
         """Update the two Home-tab status cards (lamp colour, state text, device summary)."""
@@ -853,12 +918,19 @@ class GameLingoApp:
         if self._detecting_key:
             return
         self._detecting_key = True
+        self._key_detect_stop.clear()
+        self._hotkey_watcher.set_paused(True)
         self.btn_detect_key.configure(text="按...")
         self._log("[按键检测] 请在 4 秒内按下 T / Y / MOUSE4 / MOUSE5 或任意目标键...")
 
         def _worker() -> None:
-            detected = capture_next_pressed_key(timeout_s=4.0)
-            self._ui_queue.put(("key_detected", detected))
+            detected: str | None = None
+            try:
+                detected = capture_next_pressed_key(timeout_s=4.0, stop_event=self._key_detect_stop)
+            except Exception as exc:
+                self._ui_queue.put(("log", f"[按键检测错误] {exc}"))
+            finally:
+                self._ui_queue.put(("key_detected", detected))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -893,7 +965,16 @@ class GameLingoApp:
         speak_on = bool(self.var_listen_speak.get())
         lb_name = self.var_loopback.get()
         out_name = self.var_listen_out.get()
-        vol = float(self.var_listen_vol.get())
+        vol = _safe_float(self.var_listen_vol, self.cfg.listen_volume, 0.1, 2.0)
+
+        # Keep pure-Python cfg fields synchronized so worker threads never read Tk StringVars.
+        self.cfg.listen_speak_enabled = speak_on
+        if lb_name.strip():
+            self.cfg.loopback_device_name = lb_name
+        if out_name.strip():
+            self.cfg.listen_output_device_name = out_name
+        self.cfg.listen_volume = vol
+
         dev = find_device_by_name(self.devices.outputs, out_name)
 
         same_endpoint = devices_share_endpoint(lb_name, out_name)
@@ -912,8 +993,43 @@ class GameLingoApp:
             self.lbl_isolation.configure(text="同设备 · 防回声门控已启用", style="Warn.TLabel")
         else:
             self.lbl_isolation.configure(text="双通道物理隔离 ✓", style="Good.TLabel")
-        if hasattr(self, "overlay"):
+        if hasattr(self, "overlay") and not self._shutting_down:
             self._update_status_badge()
+
+    def _on_listen_runtime_option_changed(self) -> None:
+        self._apply_listen_audio_output()
+        self.cfg.listen_target_lang = _label_to_code(TARGET_LANGUAGES, self.var_listen_tgt.get(), "zh-CN")
+        if self._listening:
+            self._stop_listen()
+            self._start_listen()
+            self._update_status_badge()
+
+    def _restart_speak_preserving_state(self) -> None:
+        """Restart the speak subsystem without unmuting a muted toggle-mode microphone."""
+        if not (self._speaking_armed or self._speaking_active):
+            return
+        was_active = self._speaking_active
+        self._stop_speak()
+        if self.cfg.ptt_mode == "toggle" and not was_active:
+            self._collect_config()
+            mic = find_device_by_name(self.devices.mics, self.var_mic.get())
+            out = find_device_by_name(self.devices.outputs, self.var_output.get())
+            if mic is None or out is None:
+                self._log("[错误] 请先选择真实麦克风与送入虚拟线通道（推荐 CABLE Input）。")
+                self._hotkey_watcher.sync_active(False)
+                return
+            if "cable" in mic.name.lower():
+                self._log("[错误] 真实麦克风误选了 CABLE Output，为防回声死循环已拦截，请改选真实耳机麦克风。")
+                self._hotkey_watcher.sync_active(False)
+                return
+            if self._ensure_speak_session():
+                self._speaking_armed = True
+                self._speaking_active = False
+                self._hotkey_watcher.sync_active(False)
+            else:
+                self._hotkey_watcher.sync_active(False)
+        else:
+            self._start_speak()
 
     def _apply_speak_controls_live(self, *, restart_if_active: bool) -> None:
         mode = _label_to_code(SPEAK_MODES, self.var_speak_mode.get(), "toggle")
@@ -927,6 +1043,7 @@ class GameLingoApp:
         self.cfg.tts_output_device_name = self.var_output.get() or self.cfg.tts_output_device_name
         self.cfg.speak_duck_during_listen = bool(self.var_duck_mic.get())
         self.cfg.speak_source_mode = _label_to_code(SPEAK_SOURCE_MODES, self.var_speak_source.get(), "auto_zh_ja_en")
+        self.cfg.speak_target_lang = _label_to_code(TARGET_LANGUAGES, self.var_speak_tgt.get(), "en")
         self.cfg.gemini_voice_name = _label_to_code(self._voice_options, self.var_voice.get(), "Achernar")
 
         use_38 = should_use_expressive_tts(self.cfg.gemini_voice_name, self.cfg.speak_voice_engine)
@@ -954,10 +1071,9 @@ class GameLingoApp:
                 self.listen_play_gate if self.cfg.speak_duck_during_listen else None
             )
 
-        if restart_if_active and self._speaking_armed:
-            self._stop_speak()
-            self._start_speak()
-        if hasattr(self, "overlay"):
+        if restart_if_active and (self._speaking_armed or self._speaking_active):
+            self._restart_speak_preserving_state()
+        if hasattr(self, "overlay") and not self._shutting_down:
             self._update_status_badge()
 
     def _collect_config(self) -> AppConfig:
@@ -980,11 +1096,11 @@ class GameLingoApp:
         self.cfg.listen_speak_enabled = bool(self.var_listen_speak.get())
         if self.var_listen_out.get().strip():
             self.cfg.listen_output_device_name = self.var_listen_out.get()
-        self.cfg.listen_volume = float(self.var_listen_vol.get())
+        self.cfg.listen_volume = _safe_float(self.var_listen_vol, self.cfg.listen_volume, 0.1, 2.0)
         self.cfg.neural_vad_enabled = bool(self.var_neural_vad.get())
-        self.cfg.listen_speech_prob = float(self.var_listen_prob.get())
-        self.cfg.vad_threshold = float(self.var_vad.get())
-        self.cfg.silence_ms = int(self.var_silence_ms.get())
+        self.cfg.listen_speech_prob = _safe_float(self.var_listen_prob, self.cfg.listen_speech_prob, 0.10, 0.95)
+        self.cfg.vad_threshold = _safe_float(self.var_vad, self.cfg.vad_threshold, 0.001, 0.5)
+        self.cfg.silence_ms = _safe_int(self.var_silence_ms, self.cfg.silence_ms, 250, 2000)
         if self.var_mic.get().strip():
             self.cfg.mic_device_name = self.var_mic.get()
         if self.var_output.get().strip():
@@ -993,16 +1109,16 @@ class GameLingoApp:
         self.cfg.hotkey_scope = _label_to_code(HOTKEY_SCOPES, self.var_hotkey_scope.get(), "speak_only")
         self.cfg.ptt_key = self.var_ptt_key.get().strip() or "T"
         self.cfg.hotkey_beep = bool(self.var_hotkey_beep.get())
-        self.cfg.mic_speech_prob = float(self.var_mic_prob.get())
-        self.cfg.mic_vad_threshold = float(self.var_mic_vad.get())
-        self.cfg.mic_silence_ms = int(self.var_silence_ms.get())
+        self.cfg.mic_speech_prob = _safe_float(self.var_mic_prob, self.cfg.mic_speech_prob, 0.10, 0.95)
+        self.cfg.mic_vad_threshold = _safe_float(self.var_mic_vad, self.cfg.mic_vad_threshold, 0.001, 0.5)
+        self.cfg.mic_silence_ms = _safe_int(self.var_silence_ms, self.cfg.mic_silence_ms, 250, 2000)
         self.cfg.speak_duck_during_listen = bool(self.var_duck_mic.get())
         self.cfg.speak_source_mode = _label_to_code(SPEAK_SOURCE_MODES, self.var_speak_source.get(), "auto_zh_ja_en")
         self.cfg.speak_target_lang = _label_to_code(TARGET_LANGUAGES, self.var_speak_tgt.get(), "en")
         self.cfg.overlay_enabled = bool(self.var_overlay_on.get())
         self.cfg.overlay_click_through = bool(self.var_overlay_lock.get())
         self.cfg.overlay_show_original = bool(self.var_overlay_orig.get())
-        self.cfg.overlay_font_size = int(self.var_overlay_font.get())
+        self.cfg.overlay_font_size = _safe_int(self.var_overlay_font, self.cfg.overlay_font_size, 11, 32)
 
         self.gemini_client.set_api_key(self.cfg.effective_gemini_api_key())
         self.gemini_client.set_model(model_id)
@@ -1025,9 +1141,17 @@ class GameLingoApp:
         custom = parse_custom_phrases(self.var_custom_phrases.get())
         preview = AppConfig(glossary_packs=packs, custom_phrases=custom)
         total = len(preview.effective_phrases())
-        self.lbl_glossary_count.configure(
-            text=f"已生效 {total} 项（通用 + {len(packs)} 词包 + {len(custom)} 自定义）"
-        )
+        if total > MAX_GLOSSARY_PHRASES:
+            text = (
+                f"已选 {total} 项（仅前 {MAX_GLOSSARY_PHRASES} 项注入 Live；"
+                f"通用 + {len(packs)} 词包 + {len(custom)} 自定义）"
+            )
+        else:
+            text = (
+                f"已生效 {total}/{MAX_GLOSSARY_PHRASES} 项"
+                f"（通用 + {len(packs)} 词包 + {len(custom)} 自定义）"
+            )
+        self.lbl_glossary_count.configure(text=text)
 
     def _apply_glossary_live(self) -> None:
         cfg = self._collect_config()
@@ -1040,11 +1164,7 @@ class GameLingoApp:
             self._start_listen()
             restarted = True
         if self._speaking_armed or self._speaking_active:
-            was_active = self._speaking_active
-            self._stop_speak()
-            self._start_speak()
-            if cfg.ptt_mode == "toggle" and not was_active:
-                self._set_toggle_mic_active(False, beep=False)
+            self._restart_speak_preserving_state()
             restarted = True
         if restarted:
             self._update_status_badge()
@@ -1085,26 +1205,31 @@ class GameLingoApp:
 
     def _apply_vad_live(self) -> None:
         neural_on = bool(self.var_neural_vad.get() and self._neural_vad_ready)
+        silence_ms = _safe_int(self.var_silence_ms, self.cfg.silence_ms, 250, 2000)
+        vad_thresh = _safe_float(self.var_vad, self.cfg.vad_threshold, 0.001, 0.5)
+        listen_prob = _safe_float(self.var_listen_prob, self.cfg.listen_speech_prob, 0.10, 0.95)
+        mic_vad_thresh = _safe_float(self.var_mic_vad, self.cfg.mic_vad_threshold, 0.001, 0.5)
+        mic_prob = _safe_float(self.var_mic_prob, self.cfg.mic_speech_prob, 0.10, 0.95)
         self._listen_segmenter.update_params(
-            threshold=float(self.var_vad.get()),
-            silence_ms=int(self.var_silence_ms.get()),
+            threshold=vad_thresh,
+            silence_ms=silence_ms,
             max_utterance_s=self.cfg.max_utterance_s,
             use_neural_vad=neural_on,
-            speech_prob_threshold=float(self.var_listen_prob.get()),
+            speech_prob_threshold=listen_prob,
         )
         self._mic_segmenter.update_params(
-            threshold=float(self.var_mic_vad.get()),
-            silence_ms=int(self.var_silence_ms.get()),
+            threshold=mic_vad_thresh,
+            silence_ms=silence_ms,
             max_utterance_s=self.cfg.max_utterance_s,
             use_neural_vad=neural_on,
-            speech_prob_threshold=float(self.var_mic_prob.get()),
+            speech_prob_threshold=mic_prob,
         )
 
     def _apply_overlay_settings(self) -> None:
         self.cfg.overlay_enabled = bool(self.var_overlay_on.get())
         self.cfg.overlay_click_through = bool(self.var_overlay_lock.get())
         self.cfg.overlay_show_original = bool(self.var_overlay_orig.get())
-        self.cfg.overlay_font_size = int(self.var_overlay_font.get())
+        self.cfg.overlay_font_size = _safe_int(self.var_overlay_font, self.cfg.overlay_font_size, 11, 32)
         self.overlay.configure_style(
             opacity=self.cfg.overlay_opacity,
             font_size=self.cfg.overlay_font_size,
@@ -1162,21 +1287,26 @@ class GameLingoApp:
             current_engine=self.cfg.speak_voice_engine,
             on_play_preview=self._play_headset_preview_pcm,
             on_apply_voice=self._on_voice_studio_apply,
+            on_voice_deleted=self._on_voice_studio_deleted,
         )
 
     def _play_headset_preview_pcm(self, pcm: bytes, sample_rate: int) -> None:
-        if not pcm:
+        if not pcm or self._shutting_down:
             return
-        dev = find_device_by_name(self.devices.outputs, self.var_listen_out.get())
+        # Read only pure-Python cfg attributes (this callback runs on a background worker thread).
+        dev = find_device_by_name(self.devices.outputs, self.cfg.listen_output_device_name)
         if dev is None and self.devices.outputs:
             dev = self.devices.outputs[0]
         if dev is None:
+            self._ui_queue.put(("log", "[试听播报] 未找到可用耳机输出设备。"))
             return
-        self.listen_play_gate.set_playing(True)
+        self.listen_play_gate.acquire()
         try:
             self.outgoing_player.play(pcm, sample_rate, dev, gain=self.cfg.listen_volume)
+        except Exception as exc:
+            self._ui_queue.put(("log", f"[试听播报错误] {exc}"))
         finally:
-            self.listen_play_gate.set_playing(False)
+            self.listen_play_gate.release()
 
     def _on_voice_studio_apply(self, voice_id: str, display_name: str, engine: str, style: str) -> None:
         prefix = "✨ " if is_custom_voice_id(voice_id) else "🎙️ "
@@ -1193,17 +1323,44 @@ class GameLingoApp:
         save_config(self._collect_config())
         self._log(f"[音色工坊] 已切换并保存回队友音色：{lbl} (引擎={engine})")
 
+    def _on_voice_studio_deleted(self, deleted_voice_id: str) -> None:
+        vid = (deleted_voice_id or "").strip()
+        if not vid:
+            return
+        builtin_codes = {code for _lbl, code in GEMINI_LIVE_VOICES}
+        if vid not in builtin_codes:
+            self._voice_options = [(lbl, code) for lbl, code in self._voice_options if code != vid]
+            if hasattr(self, "cb_voice"):
+                self.cb_voice["values"] = [x[0] for x in self._voice_options]
+        if self.cfg.gemini_voice_name == vid:
+            self.cfg.gemini_voice_name = "Achernar"
+            self.cfg.gemini_voice_label = ""
+            self.var_voice.set(_code_to_label(self._voice_options, "Achernar"))
+            self._apply_speak_controls_live(restart_if_active=True)
+            save_config(self._collect_config())
+            self._log("[音色工坊] 当前在用定制声线已删除，已自动回退默认音色 Achernar。")
+
+    def _drain_speak_tts_queue(self, *, keep_sentinel: bool = True) -> None:
+        saw_sentinel = False
+        while True:
+            try:
+                item = self._speak_tts_queue.get_nowait()
+                if item is None:
+                    saw_sentinel = True
+            except queue.Empty:
+                break
+        if keep_sentinel and saw_sentinel:
+            self._speak_tts_queue.put(None)
+
     def _speak_tts_worker_loop(self) -> None:
         while True:
-            text = self._speak_tts_queue.get()
-            if text is None:
+            item = self._speak_tts_queue.get()
+            if item is None:
                 return
             if self._shutting_down:
                 continue
-            voice_id = self.cfg.gemini_voice_name
-            model = resolve_tts_model(self.cfg.speak_voice_engine)
-            style = self.cfg.speak_voice_style
             try:
+                text, voice_id, model, style = item
                 self.voices_client.stream_tts_pcm24k(
                     text,
                     voice_id,
@@ -1214,6 +1371,46 @@ class GameLingoApp:
                 )
             except GcpApiError as exc:
                 self._ui_queue.put(("log", f"[3.8 TTS 合成错误] {exc}"))
+            except Exception as exc:
+                self._ui_queue.put(("log", f"[3.8 TTS 异常] {exc}"))
+
+    def _feed_listen_audio(self, pcm: bytes) -> None:
+        sess = self._live_listen_session
+        if sess is not None:
+            sess.feed_audio(pcm)
+
+    def _end_listen_utterance(self) -> None:
+        sess = self._live_listen_session
+        if sess is not None:
+            sess.end_utterance()
+
+    def _feed_speak_audio(self, pcm: bytes) -> None:
+        sess = self._live_speak_session
+        if sess is not None:
+            sess.feed_audio(pcm)
+
+    def _end_speak_utterance(self) -> None:
+        sess = self._live_speak_session
+        if sess is not None:
+            sess.end_utterance()
+
+    def _on_live_session_status(self, channel: str, status: str) -> None:
+        if self._shutting_down:
+            return
+        tag = "听译长连接" if channel == "incoming" else "说译长连接"
+        self._ui_queue.put(("log", f"[{tag}] {status}"))
+        if any(k in status for k in ("已就绪", "已连接", "已建立", "已恢复")):
+            self._ui_queue.put(("refresh_badge", None))
+        elif any(k in status for k in ("正在连接", "重连", "断开", "轮换")):
+            prefix = "听译" if channel == "incoming" else "说译"
+            self._ui_queue.put(("overlay_status", (f"GameLingo · {prefix}{status[:32]}", "#fbbf24")))
+
+    def _on_live_session_error(self, channel: str, err: str) -> None:
+        if self._shutting_down:
+            return
+        prefix = "听译" if channel == "incoming" else "说译"
+        self._ui_queue.put(("log", f"[{prefix}错误] {err}"))
+        self._ui_queue.put(("overlay_status", (f"GameLingo · {prefix}告警：{str(err)[:30]}", "#fbbf24")))
 
     def _ensure_speak_session(self) -> bool:
         """Ensure outgoing persistent WebSocket and speak_player are up."""
@@ -1235,9 +1432,11 @@ class GameLingoApp:
                 source_mode=self.cfg.speak_source_mode,
                 on_audio_chunk=self.speak_player.enqueue_chunk,
                 on_audio_turn_end=self.speak_player.end_turn,
+                on_interrupted=None if use_38 else self.speak_player.flush,
                 on_turn_complete=self._on_live_speak_turn_complete,
-                on_status=lambda s: self._ui_queue.put(("log", f"[说译长连接] {s}")),
-                on_error=lambda e: self._ui_queue.put(("log", f"[说译错误] {e}")),
+                on_status=lambda s: self._on_live_session_status("outgoing", s),
+                on_error=lambda e: self._on_live_session_error("outgoing", e),
+                on_fatal_error=lambda err: self._ui_queue.put(("live_fatal_error", ("outgoing", err))),
             )
             self._live_speak_session.start()
         return True
@@ -1251,10 +1450,11 @@ class GameLingoApp:
             self._mic_listener = StreamingMicListener(
                 device=mic,
                 segmenter=self._mic_segmenter,
-                on_chunk=lambda pcm: self._live_speak_session.feed_audio(pcm) if self._live_speak_session else None,
-                on_end=lambda: self._live_speak_session.end_utterance() if self._live_speak_session else None,
+                on_chunk=self._feed_speak_audio,
+                on_end=self._end_speak_utterance,
                 on_level=lambda lvl: self._ui_queue.put(("mic_level", lvl)),
                 on_error=lambda msg: self._ui_queue.put(("log", f"[自由麦错误] {msg}")),
+                on_fatal_stop=lambda msg: self._ui_queue.put(("speak_fatal_stop", msg)),
                 echo_gate=self.listen_play_gate if self.cfg.speak_duck_during_listen else None,
             )
             self._mic_listener.start()
@@ -1302,13 +1502,13 @@ class GameLingoApp:
             self._start_listen()
         self._update_status_badge()
 
-    def _start_listen(self) -> None:
+    def _start_listen(self) -> bool:
         if self._listening:
-            return
+            return True
         dev = find_device_by_name(self.devices.loopbacks, self.var_loopback.get())
         if dev is None:
             self._log("[错误] 找不到回环设备，请先点击“刷新音频设备”。")
-            return
+            return False
         self._collect_config()
         self.listen_play_gate.reset()
         self._listen_segmenter.reset()
@@ -1323,10 +1523,12 @@ class GameLingoApp:
             direction="incoming",
             on_audio_chunk=self.listen_player.enqueue_chunk,
             on_audio_turn_end=self.listen_player.end_turn,
+            on_interrupted=self.listen_player.flush,
             on_turn_complete=self._on_live_listen_turn_complete,
             on_partial=self._on_live_listen_partial,
-            on_status=lambda s: self._ui_queue.put(("log", f"[听译长连接] {s}")),
-            on_error=lambda e: self._ui_queue.put(("log", f"[听译错误] {e}")),
+            on_status=lambda s: self._on_live_session_status("incoming", s),
+            on_error=lambda e: self._on_live_session_error("incoming", e),
+            on_fatal_error=lambda err: self._ui_queue.put(("live_fatal_error", ("incoming", err))),
         )
         self._live_listen_session.start()
 
@@ -1335,16 +1537,18 @@ class GameLingoApp:
         self._listener = StreamingLoopbackListener(
             device=dev,
             segmenter=self._listen_segmenter,
-            on_chunk=lambda pcm: self._live_listen_session.feed_audio(pcm) if self._live_listen_session else None,
-            on_end=lambda: self._live_listen_session.end_utterance() if self._live_listen_session else None,
+            on_chunk=self._feed_listen_audio,
+            on_end=self._end_listen_utterance,
             on_level=lambda lvl: self._ui_queue.put(("listen_level", lvl)),
             on_error=lambda msg: self._ui_queue.put(("log", f"[错误] {msg}")),
+            on_fatal_stop=lambda msg: self._ui_queue.put(("listen_fatal_stop", msg)),
             echo_gate=gate_for_use,
         )
         self._listener.start()
         self._listening = True
         mode_desc = f"语音({self.var_listen_out.get()})+字幕" if self.var_listen_speak.get() else "仅字幕"
         self._log(f"已启动听译长连接：{dev.name} -> {self.cfg.listen_target_lang} [{mode_desc}]")
+        return True
 
     def _stop_listen(self) -> None:
         if self._listener:
@@ -1353,10 +1557,19 @@ class GameLingoApp:
         if self._live_listen_session:
             self._live_listen_session.stop()
             self._live_listen_session = None
-        self.listen_player.end_turn()
+        self.listen_player.flush()
         self.listen_play_gate.reset()
         self._listening = False
-        self._log("已停止听译长连接。")
+        if not self._shutting_down:
+            if hasattr(self, "overlay"):
+                self.overlay.set_live_entry("in", "", "")
+            self._last_listen_pct = 0
+            try:
+                self.pb_listen["value"] = 0
+                self.pb_listen_cfg["value"] = 0
+            except tk.TclError:
+                pass
+            self._log("已停止听译长连接。")
 
     def _toggle_speak(self) -> None:
         if self._speaking_armed or self._speaking_active:
@@ -1368,32 +1581,43 @@ class GameLingoApp:
             self._start_speak()
         self._update_status_badge()
 
-    def _start_speak(self) -> None:
+    def _start_speak(self) -> bool:
         self._collect_config()
         mic = find_device_by_name(self.devices.mics, self.var_mic.get())
         out = find_device_by_name(self.devices.outputs, self.var_output.get())
         if mic is None or out is None:
             self._log("[错误] 请先选择真实麦克风与送入虚拟线通道（推荐 CABLE Input）。")
-            return
+            self._hotkey_watcher.sync_active(False)
+            return False
         if "cable" in mic.name.lower():
             self._log("[错误] 真实麦克风误选了 CABLE Output，为防回声死循环已拦截，请改选真实耳机麦克风。")
-            return
+            self._hotkey_watcher.sync_active(False)
+            return False
 
         if self.cfg.ptt_mode == "open_mic":
-            self._start_open_mic_stream()
+            if not self._start_open_mic_stream():
+                self._hotkey_watcher.sync_active(False)
+                return False
             self._hotkey_watcher.sync_active(True)
             self._log(f"已启动自由麦常开：{mic.name} -> {out.name}")
-        elif self.cfg.ptt_mode == "toggle":
-            self._start_open_mic_stream()
+            return True
+        if self.cfg.ptt_mode == "toggle":
+            if not self._start_open_mic_stream():
+                self._hotkey_watcher.sync_active(False)
+                return False
             self._hotkey_watcher.sync_active(True)
             self._log(f"已开启语音（按键切换模式）：按 [{self.cfg.ptt_key}] 随时切换开/关。")
-        else:
-            # Hold mode: pre-warm persistent WebSocket so holding hotkey has sub-second latency
-            self._ensure_speak_session()
-            self._speaking_armed = True
-            self._speaking_active = False
+            return True
+
+        # Hold mode: pre-warm persistent WebSocket so holding hotkey has sub-second latency
+        if not self._ensure_speak_session():
             self._hotkey_watcher.sync_active(False)
-            self._log(f"已就绪（长按开关模式）：按住 [{self.cfg.ptt_key}] 说话，松开自动发送英文到 {out.name}。")
+            return False
+        self._speaking_armed = True
+        self._speaking_active = False
+        self._hotkey_watcher.sync_active(False)
+        self._log(f"已就绪（长按开关模式）：按住 [{self.cfg.ptt_key}] 说话，松开自动发送英文到 {out.name}。")
+        return True
 
     def _stop_speak(self) -> None:
         if self._ptt_streamer.is_recording:
@@ -1401,14 +1625,23 @@ class GameLingoApp:
         self._stop_open_mic_stream(keep_session=False)
         self._speaking_armed = False
         self._speaking_active = False
-        self.speak_player.end_turn()
-        self._log("已关闭回队友说译。")
+        self._drain_speak_tts_queue()
+        self.speak_player.flush()
+        if not self._shutting_down:
+            self._last_mic_pct = 0
+            try:
+                self.pb_mic["value"] = 0
+                self.pb_mic_cfg["value"] = 0
+            except tk.TclError:
+                pass
+            self._log("已关闭回队友说译。")
 
     def _handle_hotkey_activate(self) -> None:
         if self._shutting_down:
             return
         if not self._ensure_api_key(silent=True):
             self._hotkey_watcher.sync_active(False)
+            self._update_status_badge()
             return
 
         mode = self.cfg.ptt_mode
@@ -1425,10 +1658,12 @@ class GameLingoApp:
             if mic_chk is not None and "cable" in mic_chk.name.lower():
                 self._log("[错误] 真实麦克风误选了 CABLE Output，已阻止开启以防死循环。")
                 self._hotkey_watcher.sync_active(False)
+                self._update_status_badge()
                 return
             ok = self._start_open_mic_stream()
             if not ok:
                 self._hotkey_watcher.sync_active(False)
+                self._update_status_badge()
                 return
             self._log(f"[热键 {key}] 切换开启 -> {'全部语音(听译+回队友)' if scope == 'all_voice' else '回队友自由麦已开'}")
             self._update_status_badge()
@@ -1439,9 +1674,11 @@ class GameLingoApp:
             if mic is not None and "cable" in mic.name.lower():
                 self._log("[错误] 真实麦克风误选了 CABLE Output，已阻止开启以防死循环。")
                 self._hotkey_watcher.sync_active(False)
+                self._update_status_badge()
                 return
             if mic is None or not self._ensure_speak_session():
                 self._hotkey_watcher.sync_active(False)
+                self._update_status_badge()
                 return
             self._speaking_armed = True
             self._speaking_active = True
@@ -1476,12 +1713,16 @@ class GameLingoApp:
             self._update_status_badge()
 
     def _on_ptt_pcm_chunk(self, pcm16k: bytes) -> None:
-        if self._live_speak_session:
-            self._live_speak_session.feed_audio(pcm16k)
+        sess = self._live_speak_session
+        if sess is not None:
+            sess.feed_audio(pcm16k)
 
     def _on_ptt_stream_finished(self, total_bytes: int) -> None:
-        if self._live_speak_session and total_bytes >= 3200:
-            self._live_speak_session.end_utterance()
+        sess = self._live_speak_session
+        if sess is not None and total_bytes >= 3200:
+            sess.end_utterance()
+        if not self._shutting_down:
+            self._ui_queue.put(("ptt_auto_stopped", total_bytes))
 
     def _update_status_badge(self) -> None:
         any_on = self._listening or self._speaking_armed or self._speaking_active
@@ -1551,67 +1792,131 @@ class GameLingoApp:
         self._ui_queue.put(("subtitle", ("out", orig, trans or "(语音已发送)", "")))
         self._ui_queue.put(("log", f"[{self._speak_log_tag(orig)}] {orig or '(语音)'}  =>  {trans or '(语音已输出)'}"))
         if trans and should_use_expressive_tts(self.cfg.gemini_voice_name, self.cfg.speak_voice_engine):
-            self._speak_tts_queue.put(trans)
+            self._speak_tts_queue.put(
+                (
+                    trans,
+                    self.cfg.gemini_voice_name,
+                    resolve_tts_model(self.cfg.speak_voice_engine),
+                    self.cfg.speak_voice_style,
+                )
+            )
 
     def _run_listen_voice_test(self) -> None:
+        if self._testing_listen_voice:
+            return
         if not self._ensure_api_key():
             return
-        self._log(f"正在测试耳机中文播报 -> {self.var_listen_out.get()} ...")
-        threading.Thread(target=self._listen_voice_test_worker, daemon=True).start()
+        self._testing_listen_voice = True
+        if hasattr(self, "btn_listen_test"):
+            self.btn_listen_test.configure(state="disabled")
+        target_lang = self.cfg.listen_target_lang
+        voice_name = self.cfg.gemini_voice_name
+        phrases = self.cfg.effective_phrases()
+        out_name = self.cfg.listen_output_device_name
+        volume = self.cfg.listen_volume
+        self._log(f"正在测试耳机中文播报 -> {out_name or self.var_listen_out.get()} ...")
+        threading.Thread(
+            target=self._listen_voice_test_worker,
+            args=(target_lang, voice_name, phrases, out_name, volume),
+            daemon=True,
+        ).start()
 
-    def _listen_voice_test_worker(self) -> None:
+    def _listen_voice_test_worker(
+        self,
+        target_lang: str,
+        voice_name: str,
+        phrases: list[str],
+        out_name: str,
+        volume: float,
+    ) -> None:
         try:
             res = self.gemini_client.translate_text_to_audio(
                 "Enemy flanking on the right, watch behind you!",
-                target_lang=self.cfg.listen_target_lang,
-                voice_name=self.cfg.gemini_voice_name,
-                phrases=self.cfg.effective_phrases(),
+                target_lang=target_lang,
+                voice_name=voice_name,
+                phrases=phrases,
+                direction="incoming",
             )
             self._ui_queue.put(("subtitle", ("in", "Enemy flanking on the right, watch behind you!", res.translated_text, "EN")))
             self._ui_queue.put(("log", f"[耳机播报测试] => {res.translated_text}"))
             if res.audio_pcm24k:
-                dev = find_device_by_name(self.devices.outputs, self.cfg.listen_output_device_name)
-                if dev is not None:
-                    self.listen_play_gate.set_playing(True)
+                dev = find_device_by_name(self.devices.outputs, out_name)
+                if dev is None:
+                    self._ui_queue.put(("log", "[耳机播报测试] 未找到可用耳机输出设备，仅显示字幕。"))
+                else:
+                    self.listen_play_gate.acquire()
                     try:
-                        self.outgoing_player.play(res.audio_pcm24k, 24000, dev, gain=self.cfg.listen_volume)
+                        self.outgoing_player.play(res.audio_pcm24k, 24000, dev, gain=volume)
                     finally:
-                        self.listen_play_gate.set_playing(False)
+                        self.listen_play_gate.release()
         except GcpApiError as exc:
             self._ui_queue.put(("log", f"[耳机播报测试错误] {exc}"))
+        except Exception as exc:
+            self._ui_queue.put(("log", f"[耳机播报测试异常] {exc}"))
+        finally:
+            self._testing_listen_voice = False
+            self._ui_queue.put(("test_done", "listen"))
 
     def _run_tts_test(self) -> None:
+        if self._testing_tts:
+            return
         if not self._ensure_api_key():
             return
         text = self.var_test_text.get().strip()
         if not text:
             return
+        self._testing_tts = True
+        if hasattr(self, "btn_tts_test"):
+            self.btn_tts_test.configure(state="disabled")
+        target_lang = self.cfg.speak_target_lang
+        voice_name = self.cfg.gemini_voice_name
+        phrases = self.cfg.effective_phrases()
+        source_mode = self.cfg.speak_source_mode
+        out_name = self.cfg.tts_output_device_name
+        voice_engine = self.cfg.speak_voice_engine
+        voice_style = self.cfg.speak_voice_style
         self._log(f"正在通过 Gemini Live 测试回队友播报：{text}")
-        threading.Thread(target=self._test_tts_worker, args=(text,), daemon=True).start()
+        threading.Thread(
+            target=self._test_tts_worker,
+            args=(text, target_lang, voice_name, phrases, source_mode, out_name, voice_engine, voice_style),
+            daemon=True,
+        ).start()
 
-    def _test_tts_worker(self, text: str) -> None:
+    def _test_tts_worker(
+        self,
+        text: str,
+        target_lang: str,
+        voice_name: str,
+        phrases: list[str],
+        source_mode: str,
+        out_name: str,
+        voice_engine: str,
+        voice_style: str,
+    ) -> None:
         try:
             res = self.gemini_client.translate_text_to_audio(
                 text,
-                target_lang=self.cfg.speak_target_lang,
-                voice_name=self.cfg.gemini_voice_name,
-                phrases=self.cfg.effective_phrases(),
-                source_mode=self.cfg.speak_source_mode,
+                target_lang=target_lang,
+                voice_name=voice_name,
+                phrases=phrases,
+                source_mode=source_mode,
+                direction="outgoing",
             )
             translated = res.translated_text or text
             if translated:
                 self._ui_queue.put(("subtitle", ("out", res.original_text or text, translated, "")))
                 self._ui_queue.put(("log", f"[说] {res.original_text or text}  =>  {translated}"))
-            out = find_device_by_name(self.devices.outputs, self.cfg.tts_output_device_name)
+            out = find_device_by_name(self.devices.outputs, out_name)
             if out is None:
+                self._ui_queue.put(("log", "[播报测试] 未选择送入虚拟线输出设备，仅显示字幕。"))
                 return
-            if should_use_expressive_tts(self.cfg.gemini_voice_name, self.cfg.speak_voice_engine):
-                model = resolve_tts_model(self.cfg.speak_voice_engine)
+            if should_use_expressive_tts(voice_name, voice_engine):
+                model = resolve_tts_model(voice_engine)
                 pcm24k = self.voices_client.stream_tts_pcm24k(
                     translated,
-                    self.cfg.gemini_voice_name,
+                    voice_name,
                     model=model,
-                    style=self.cfg.speak_voice_style,
+                    style=voice_style,
                 )
                 if pcm24k:
                     self.outgoing_player.play(pcm24k, 24000, out)
@@ -1619,64 +1924,141 @@ class GameLingoApp:
                 self.outgoing_player.play(res.audio_pcm24k, 24000, out)
         except GcpApiError as exc:
             self._ui_queue.put(("log", f"[播报测试错误] {exc}"))
+        except Exception as exc:
+            self._ui_queue.put(("log", f"[播报测试异常] {exc}"))
+        finally:
+            self._testing_tts = False
+            self._ui_queue.put(("test_done", "tts"))
 
     def _run_api_self_test(self) -> None:
+        if self._testing_api:
+            return
         if not self._ensure_api_key():
             return
+        self._testing_api = True
+        if hasattr(self, "btn_api_test"):
+            self.btn_api_test.configure(state="disabled")
         model_id = self._resolve_model_from_cfg()
         self._log(f"正在测试 {model_id} WebSocket 握手与实时翻译...")
         threading.Thread(target=self._api_self_test_worker, daemon=True).start()
 
     def _api_self_test_worker(self) -> None:
-        res = self.gemini_client.self_test()
-        self._ui_queue.put(("log", f"  WebSocket 连接: {'✓' if res.connect_ok else '✗'} {res.connect_detail}"))
-        self._ui_queue.put(("log", f"  实时翻译自检: {'✓' if res.translate_ok else '✗'} {res.translate_detail}"))
-        if res.all_ok:
-            self._ui_queue.put(("log", "[成功] Gemini Live API 连通正常！"))
+        try:
+            res = self.gemini_client.self_test()
+            self._ui_queue.put(("log", f"  WebSocket 连接: {'✓' if res.connect_ok else '✗'} {res.connect_detail}"))
+            self._ui_queue.put(("log", f"  实时翻译自检: {'✓' if res.translate_ok else '✗'} {res.translate_detail}"))
+            if res.all_ok:
+                self._ui_queue.put(("log", "[成功] Gemini Live API 连通正常！"))
+        except Exception as exc:
+            self._ui_queue.put(("log", f"[API 自检异常] {exc}"))
+        finally:
+            self._testing_api = False
+            self._ui_queue.put(("test_done", "api"))
 
     def _log(self, msg: str) -> None:
+        if self._shutting_down:
+            return
         ts = datetime.datetime.now().strftime("%H:%M:%S")
         line = f"[{ts}] {msg}"
-        self.txt_log.configure(state="normal")
-        self.txt_log.insert("end", line + "\n")
-        self.txt_log.see("end")
-        self.txt_log.configure(state="disabled")
-        if hasattr(self, "lbl_last_log"):
-            self.lbl_last_log.configure(text=line)
+        try:
+            self.txt_log.configure(state="normal")
+            self.txt_log.insert("end", line + "\n")
+            total_lines = int(self.txt_log.index("end-1c").split(".")[0]) - 1
+            if total_lines > MAX_LOG_LINES:
+                excess = total_lines - MAX_LOG_LINES
+                self.txt_log.delete("1.0", f"{excess + 1}.0")
+            self.txt_log.see("end")
+            self.txt_log.configure(state="disabled")
+            if hasattr(self, "lbl_last_log"):
+                self.lbl_last_log.configure(text=line)
+        except tk.TclError:
+            pass
 
     def _poll_ui_queue(self) -> None:
         if self._shutting_down:
             return
-        # Streaming subtitle updates can arrive many times per poll; only the newest one matters.
+        # Streaming subtitle & meter updates can arrive rapidly; coalesce per poll batch.
         live_sub: tuple | None = None
+        latest_listen_pct: int | None = None
+        latest_mic_pct: int | None = None
+        processed = 0
+        hit_limit = False
+
         try:
-            while True:
+            while processed < _UI_QUEUE_MAX_BATCH:
                 kind, payload = self._ui_queue.get_nowait()
+                processed += 1
                 if kind == "log":
                     self._log(str(payload))
                 elif kind == "subtitle_live":
                     live_sub = payload  # type: ignore[assignment]
                 elif kind == "subtitle":
-                    live_sub = None
                     items = payload  # type: ignore[misc]
                     if len(items) == 4:
                         direction, orig, trans, lang_tag = items
                     else:
                         direction, orig, trans = items
                         lang_tag = ""
+                    # Only clear a queued streaming subtitle when the finalized entry is incoming.
+                    if direction == "in" and (live_sub is None or live_sub[0] == "in"):
+                        live_sub = None
                     self.overlay.push_entry(direction, orig, trans, lang_tag)
                 elif kind == "listen_level":
-                    val = min(100, int(float(payload) * 100))  # type: ignore[arg-type]
-                    self.pb_listen["value"] = val
-                    self.pb_listen_cfg["value"] = val
+                    latest_listen_pct = max(0, min(100, int(float(payload) * 100)))  # type: ignore[arg-type]
                 elif kind == "mic_level":
-                    val = min(100, int(float(payload) * 100))  # type: ignore[arg-type]
-                    self.pb_mic["value"] = val
-                    self.pb_mic_cfg["value"] = val
+                    latest_mic_pct = max(0, min(100, int(float(payload) * 100)))  # type: ignore[arg-type]
                 elif kind == "hotkey_activate":
                     self._handle_hotkey_activate()
                 elif kind == "hotkey_deactivate":
                     self._handle_hotkey_deactivate()
+                elif kind == "listen_fatal_stop":
+                    reason = str(payload or "听译音频捕获异常中断")
+                    self._log(f"[听译中断] {reason}")
+                    if self._listening:
+                        self._stop_listen()
+                    self._update_status_badge()
+                    self.overlay.set_status(f"GameLingo · 听译中断：{reason[:34]}", "#f87171")
+                elif kind == "speak_fatal_stop":
+                    reason = str(payload or "麦克风捕获异常中断")
+                    self._log(f"[说译中断] {reason}")
+                    if self._speaking_armed or self._speaking_active:
+                        self._stop_speak()
+                    self._hotkey_watcher.sync_active(False)
+                    self._update_status_badge()
+                    self.overlay.set_status(f"GameLingo · 说译中断：{reason[:34]}", "#f87171")
+                elif kind == "ptt_auto_stopped":
+                    if self._speaking_active and self.cfg.ptt_mode == "hold":
+                        self._speaking_active = False
+                        # Keep hotkey active in all_voice scope so releasing the key still fires
+                        # hotkey_deactivate to stop listening cleanly; sync False in speak_only.
+                        if self.cfg.hotkey_scope != "all_voice":
+                            self._hotkey_watcher.sync_active(False)
+                        self._log("[长按录音] 达到单次时长上限或录音已结束，已自动停止发送。")
+                        self._update_status_badge()
+                elif kind == "live_fatal_error":
+                    channel, msg = payload  # type: ignore[misc]
+                    label = "听译" if channel == "incoming" else "说译"
+                    self._log(f"[{label}致命错误] {msg}")
+                    if channel == "incoming" and self._listening:
+                        self._stop_listen()
+                    elif channel == "outgoing" and (self._speaking_armed or self._speaking_active):
+                        self._stop_speak()
+                        self._hotkey_watcher.sync_active(False)
+                    self._update_status_badge()
+                    self.overlay.set_status(f"GameLingo · {label}连接失败：{str(msg)[:34]}", "#f87171")
+                elif kind == "overlay_status":
+                    text, color = payload  # type: ignore[misc]
+                    self.overlay.set_status(str(text), str(color))
+                elif kind == "refresh_badge":
+                    self._update_status_badge()
+                elif kind == "test_done":
+                    test_kind = str(payload)
+                    if test_kind == "api" and hasattr(self, "btn_api_test"):
+                        self.btn_api_test.configure(state="normal")
+                    elif test_kind == "listen" and hasattr(self, "btn_listen_test"):
+                        self.btn_listen_test.configure(state="normal")
+                    elif test_kind == "tts" and hasattr(self, "btn_tts_test"):
+                        self.btn_tts_test.configure(state="normal")
                 elif kind == "key_detected":
                     self._detecting_key = False
                     self.btn_detect_key.configure(text="测键")
@@ -1690,24 +2072,88 @@ class GameLingoApp:
                         self._log(f"[按键检测] 已识别并绑定热键：{key_name}")
                     else:
                         self._log("[按键检测] 4 秒内未检测到按键（如侧键被鼠标驱动映射为宏，建议用 T / Y 或自由麦）。")
+                    self._hotkey_watcher.set_paused(False)
+            else:
+                hit_limit = True
         except queue.Empty:
             pass
+
+        if latest_listen_pct is not None and latest_listen_pct != self._last_listen_pct:
+            self._last_listen_pct = latest_listen_pct
+            self.pb_listen["value"] = latest_listen_pct
+            self.pb_listen_cfg["value"] = latest_listen_pct
+        if latest_mic_pct is not None and latest_mic_pct != self._last_mic_pct:
+            self._last_mic_pct = latest_mic_pct
+            self.pb_mic["value"] = latest_mic_pct
+            self.pb_mic_cfg["value"] = latest_mic_pct
         if live_sub is not None:
             self.overlay.set_live_entry(*live_sub)
-        self.root.after(25, self._poll_ui_queue)
+
+        next_delay = 5 if (hit_limit or not self._ui_queue.empty()) else 25
+        self.root.after(next_delay, self._poll_ui_queue)
 
     def _on_close(self) -> None:
+        if self._shutting_down:
+            return
         self._shutting_down = True
-        save_config(self._collect_config())
-        self._speak_tts_queue.put(None)
-        self._hotkey_watcher.stop()
-        self._stop_listen()
-        self._stop_speak()
-        self.listen_player.stop()
-        self.speak_player.stop()
-        shutdown_audio_engine()
-        self.overlay.destroy()
-        self.root.destroy()
+        try:
+            try:
+                save_config(self._collect_config())
+            except Exception:
+                pass
+
+            self._key_detect_stop.set()
+            try:
+                if self._voice_studio is not None:
+                    self._voice_studio.close()
+                    self._voice_studio = None
+            except Exception:
+                pass
+            try:
+                self.voices_client.close()
+            except Exception:
+                pass
+
+            # Fan out non-blocking stop signals concurrently so worker threads exit in parallel.
+            self._drain_speak_tts_queue()
+            self._speak_tts_queue.put(None)
+            for comp in (
+                self._hotkey_watcher,
+                self._ptt_streamer,
+                self._listener,
+                self._live_listen_session,
+                self._mic_listener,
+                self._live_speak_session,
+                self.listen_player,
+                self.speak_player,
+            ):
+                if comp is not None:
+                    try:
+                        comp.request_stop()
+                    except Exception:
+                        pass
+
+            for stopper in (
+                self._hotkey_watcher.stop,
+                self._stop_listen,
+                self._stop_speak,
+                self.listen_player.stop,
+                self.speak_player.stop,
+                lambda: shutdown_audio_engine(force=True),
+            ):
+                try:
+                    stopper()
+                except Exception:
+                    pass
+        finally:
+            try:
+                self.overlay.destroy()
+            except Exception:
+                pass
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
 
     def run(self) -> None:
         self.root.mainloop()

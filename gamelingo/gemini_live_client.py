@@ -15,8 +15,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import json
+import random
+import re
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -73,6 +77,95 @@ def _live1_realtime_input_config(silence_ms: int | None) -> dict[str, Any] | Non
     return {"automaticActivityDetection": {"silenceDurationMs": int(silence_ms)}}
 
 
+def _sanitize_live_prebuilt_voice(voice_name: str, default: str = "Achernar") -> str:
+    """Return a valid prebuilt Gemini Live voice name, falling back on custom IDs or 'replicate'."""
+    v = (voice_name or "").strip()
+    low = v.lower()
+    if (
+        not v
+        or low == "replicate"
+        or low.startswith("voice_")
+        or low.startswith("voicekey_")
+    ):
+        return default
+    return v
+
+
+def _parse_duration_s(val: Any) -> float | None:
+    """Parse a protobuf Duration string such as '50s' or '50.5s' into seconds."""
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val) if val >= 0 else None
+    if isinstance(val, dict):
+        secs = val.get("seconds")
+        nanos = val.get("nanos", 0)
+        if secs is not None:
+            try:
+                parsed = float(secs) + float(nanos) / 1e9
+                return parsed if parsed >= 0 else None
+            except (TypeError, ValueError):
+                return None
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    if s.endswith("s"):
+        s = s[:-1].strip()
+    try:
+        parsed = float(s)
+        return parsed if parsed >= 0 else None
+    except ValueError:
+        return None
+
+
+def _is_fatal_live_error(exc: Exception) -> bool:
+    """Return True if a Live WebSocket error is non-recoverable and should stop reconnecting."""
+    rcvd = getattr(exc, "rcvd", None)
+    if getattr(rcvd, "code", None) == 1007:
+        return True
+    err_l = str(exc).lower()
+    if (
+        "api key not valid" in err_l
+        or "permission denied" in err_l
+        or "spend cap" in err_l
+        or "invalid argument" in err_l
+    ):
+        return True
+    return bool(re.search(r"\b1007\b", err_l))
+
+
+def _join_and_trim_caption(parts: list[str], max_chars: int = 600) -> str:
+    """Join streaming transcript chunks cleanly and keep the trailing <= max_chars without mid-word cuts."""
+    if not parts:
+        return ""
+    merged: list[str] = []
+    for piece in parts:
+        if not piece:
+            continue
+        if merged:
+            prev = merged[-1]
+            if (
+                prev
+                and prev[-1] in ".!?,;:"
+                and piece[0].isascii()
+                and piece[0].isalpha()
+            ):
+                merged.append(" ")
+        merged.append(piece)
+    text = "".join(merged).strip()
+    if len(text) <= max_chars:
+        return text
+    cut_idx = len(text) - max_chars
+    prev_ch = text[cut_idx - 1]
+    tail = text[cut_idx:]
+    if prev_ch.isascii() and prev_ch.isalnum() and tail and tail[0].isascii() and tail[0].isalnum():
+        sp = tail.find(" ", 0, min(32, len(tail)))
+        if sp != -1 and sp + 1 < len(tail):
+            tail = tail[sp + 1 :]
+    return tail.strip()
+
+
 def build_incoming_setup(
     model: str,
     target_lang: str = "zh-CN",
@@ -127,6 +220,7 @@ def build_incoming_setup(
 
     # gemini-live-1 requires responseModalities=["AUDIO"]; incoming mode reads outputAudioTranscription
     # and ignores audio bytes so subtitles stay silent and never cover game footsteps.
+    live_voice = _sanitize_live_prebuilt_voice(voice_name, default="Fola")
     msg_in: dict[str, Any] = {
         "setup": {
             "model": f"models/{model}",
@@ -148,12 +242,13 @@ def build_incoming_setup(
             },
             "inputAudioTranscription": {},
             "outputAudioTranscription": {},
+            "contextWindowCompression": {"slidingWindow": {}},
             "generationConfig": {
                 "responseModalities": ["AUDIO"],
                 "temperature": LIVE_TEMPERATURE,
                 "speechConfig": {
                     "voiceConfig": {
-                        "prebuiltVoiceConfig": {"voiceName": voice_name or "Fola"}
+                        "prebuiltVoiceConfig": {"voiceName": live_voice}
                     }
                 },
             },
@@ -272,13 +367,7 @@ def build_outgoing_setup(
 
     # Custom Voice Design IDs (voice_...) are not accepted on Live WebSocket; fall back to
     # a neutral Live voice because outgoing audio will be synthesized by Gemini 3.8 TTS instead.
-    live_voice = (voice_name or "Achernar").strip()
-    if (
-        live_voice.lower().startswith("voice_")
-        or live_voice.lower().startswith("voicekey_")
-        or live_voice.lower() == "replicate"
-    ):
-        live_voice = "Achernar"
+    live_voice = _sanitize_live_prebuilt_voice(voice_name, default="Achernar")
 
     if auto_mode:
         persona = (
@@ -321,6 +410,7 @@ def build_outgoing_setup(
             },
             "inputAudioTranscription": {},
             "outputAudioTranscription": {},
+            "contextWindowCompression": {"slidingWindow": {}},
             "generationConfig": {
                 "responseModalities": ["AUDIO"],
                 "temperature": LIVE_TEMPERATURE,
@@ -365,18 +455,18 @@ def _pcm16_rms_fast(chunk: bytes) -> float:
     return math.sqrt(acc / count) if count else 0.0
 
 
-def parse_server_content(
+def parse_server_content_ex(
     msg: dict[str, Any],
     *,
     want_audio: bool,
-) -> tuple[str, str, bytes, str, bool]:
+) -> tuple[str, str, bytes, str, bool, bool]:
     """Parse one BidiGenerateContent server message.
 
-    Returns: (input_text, output_text, audio_pcm_bytes, detected_lang, is_turn_complete)
+    Returns: (input_text, output_text, audio_pcm_bytes, detected_lang, is_turn_complete, is_interrupted)
     """
     sc = msg.get("serverContent")
     if not isinstance(sc, dict):
-        return "", "", b"", "", False
+        return "", "", b"", "", False, False
 
     in_text = ""
     out_text = ""
@@ -392,23 +482,47 @@ def parse_server_content(
     out_tr = sc.get("outputTranscription")
     if isinstance(out_tr, dict):
         out_text += str(out_tr.get("text") or "")
+    has_out_transcription = bool(out_text)
 
     model_turn = sc.get("modelTurn")
     if isinstance(model_turn, dict):
         for part in model_turn.get("parts") or []:
             if not isinstance(part, dict):
                 continue
-            if not want_audio and part.get("text"):
+            if part.get("thought"):
+                continue
+            if not want_audio and not has_out_transcription and part.get("text"):
                 out_text += str(part["text"])
             inline = part.get("inlineData")
             if want_audio and isinstance(inline, dict) and inline.get("data"):
-                raw = base64.b64decode(inline["data"])
-                raw = _strip_leading_zero_pcm(raw)
+                try:
+                    raw = base64.b64decode(inline["data"])
+                except (ValueError, binascii.Error, TypeError):
+                    raw = b""
                 if raw:
-                    audio_bytes.extend(raw)
+                    raw = _strip_leading_zero_pcm(raw)
+                    even_len = len(raw) & ~1
+                    if even_len:
+                        audio_bytes.extend(raw[:even_len])
 
     done = bool(sc.get("turnComplete"))
-    return in_text, out_text, bytes(audio_bytes), detected_lang, done
+    interrupted = bool(sc.get("interrupted"))
+    return in_text, out_text, bytes(audio_bytes), detected_lang, done, interrupted
+
+
+def parse_server_content(
+    msg: dict[str, Any],
+    *,
+    want_audio: bool,
+) -> tuple[str, str, bytes, str, bool]:
+    """Parse one BidiGenerateContent server message.
+
+    Returns: (input_text, output_text, audio_pcm_bytes, detected_lang, is_turn_complete)
+    """
+    in_text, out_text, audio_bytes, detected_lang, done, _interrupted = parse_server_content_ex(
+        msg, want_audio=want_audio
+    )
+    return in_text, out_text, audio_bytes, detected_lang, done
 
 
 class GeminiLiveClient:
@@ -457,7 +571,7 @@ class GeminiLiveClient:
             # Wait briefly for setupComplete before streaming media
             raw_ack = await asyncio.wait_for(ws.recv(), timeout=self._timeout_s)
             ack = json.loads(raw_ack)
-            if "error" in ack:
+            if isinstance(ack, dict) and ack.get("error"):
                 err_msg = redact_secret(str(ack["error"]), self._api_key)
                 raise GcpApiError(f"Gemini Live 建连失败：{err_msg}")
 
@@ -487,7 +601,7 @@ class GeminiLiveClient:
                 except asyncio.TimeoutError:
                     break
                 data = json.loads(raw)
-                if "error" in data:
+                if isinstance(data, dict) and data.get("error"):
                     err_msg = redact_secret(str(data["error"]), self._api_key)
                     raise GcpApiError(f"Gemini Live 响应错误：{err_msg}")
                 in_t, out_t, aud, lang, done = parse_server_content(data, want_audio=want_audio)
@@ -571,6 +685,7 @@ class GeminiLiveClient:
         voice_name: str = "Fola",
         phrases: list[str] | None = None,
         source_mode: str = "auto_zh_ja_en",
+        direction: str = "outgoing",
     ) -> LiveTranslationResult:
         """Translate typed test text into spoken PCM24k audio (uses gemini-live-1 TEXT input)."""
         self._require_ready()
@@ -579,13 +694,21 @@ class GeminiLiveClient:
             return LiveTranslationResult()
         if self._model == "gemini-4-live-translate":
             raise GcpApiError("gemini-4-live-translate 仅支持音频输入，请改用按键说话测试。")
-        setup = build_outgoing_setup(
-            model=self._model,
-            target_lang=target_lang,
-            voice_name=voice_name,
-            phrases=phrases,
-            source_mode=source_mode,
-        )
+        if direction == "incoming":
+            setup = build_incoming_setup(
+                model=self._model,
+                target_lang=target_lang,
+                phrases=phrases,
+                voice_name=voice_name,
+            )
+        else:
+            setup = build_outgoing_setup(
+                model=self._model,
+                target_lang=target_lang,
+                voice_name=voice_name,
+                phrases=phrases,
+                source_mode=source_mode,
+            )
         try:
             res = asyncio.run(self._run_session(setup, text_prompt=cleaned, want_audio=True))
             if not res.original_text:
@@ -619,7 +742,7 @@ class GeminiLiveClient:
                 ) as ws:
                     await ws.send(json.dumps(build_incoming_setup(self._model, "zh-CN")))
                     ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=self._timeout_s))
-                    if "error" in ack:
+                    if isinstance(ack, dict) and ack.get("error"):
                         raise GcpApiError(redact_secret(str(ack["error"]), self._api_key))
 
             try:
@@ -684,6 +807,10 @@ class PersistentLiveListenSession:
     IDLE_STANDBY_S = 100.0
     MAX_TURNS_PER_SESSION = 12
     MAX_PENDING_BYTES = 16000 * 2 * 10  # 10 s cap while reconnecting
+    MAX_QUEUE_ITEMS = 120  # ~6 s cap for 50 ms PCM frames
+    STALE_AUDIO_MAX_AGE_S = 4.0
+    MAX_CAPTION_CHARS = 600
+    PENDING_TURN_TIMEOUT_S = 8.0
 
     def __init__(
         self,
@@ -691,7 +818,7 @@ class PersistentLiveListenSession:
         api_key: str,
         model: str = "gemini-live-1",
         target_lang: str = "zh-CN",
-        voice_name: str = "Fola",
+        voice_name: str = "Achernar",
         phrases: list[str] | None = None,
         direction: str = "incoming",
         suppress_audio: bool = False,
@@ -702,6 +829,8 @@ class PersistentLiveListenSession:
         on_partial: Callable[[str, str], None] | None = None,
         on_status: Callable[[str], None] | None = None,
         on_error: Callable[[str], None] | None = None,
+        on_interrupted: Callable[[], None] | None = None,
+        on_fatal_error: Callable[[str], None] | None = None,
     ) -> None:
         self._api_key = (api_key or "").strip()
         self._model = model
@@ -719,12 +848,104 @@ class PersistentLiveListenSession:
         self._on_partial = on_partial
         self._on_status = on_status
         self._on_error = on_error
+        self._on_interrupted = on_interrupted
+        self._on_fatal_error = on_fatal_error
 
         self._stop_flag = False
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._in_queue: asyncio.Queue[tuple[str, bytes]] | None = None
+        self._in_queue: asyncio.Queue[tuple[str, bytes, float]] | None = None
+        self._supervisor_task: asyncio.Task[Any] | None = None
         self._ready_evt = threading.Event()
+
+    @staticmethod
+    def _unpack_event(ev: tuple[Any, ...]) -> tuple[str, bytes, float]:
+        if len(ev) >= 3:
+            return str(ev[0]), ev[1], float(ev[2])
+        return str(ev[0]), ev[1], time.monotonic()
+
+    def _schedule_on_loop(self, fn: Callable[..., Any], *args: Any) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed() or not loop.is_running():
+            return
+        try:
+            loop.call_soon_threadsafe(fn, *args)
+        except RuntimeError:
+            pass
+
+    def _enqueue_nowait(self, kind: str, data: bytes) -> None:
+        q = self._in_queue
+        if q is None:
+            return
+        while q.qsize() >= self.MAX_QUEUE_ITEMS:
+            items: list[tuple[str, bytes, float]] = []
+            while not q.empty():
+                try:
+                    items.append(self._unpack_event(q.get_nowait()))
+                except asyncio.QueueEmpty:
+                    break
+            if items:
+                drop_idx = next((i for i, it in enumerate(items) if it[0] == "audio"), None)
+                if drop_idx is None:
+                    drop_idx = next((i for i, it in enumerate(items) if it[0] != "stop"), 0)
+                items.pop(drop_idx)
+                for it in items:
+                    try:
+                        q.put_nowait(it)
+                    except asyncio.QueueFull:
+                        break
+            if q.qsize() >= self.MAX_QUEUE_ITEMS:
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+        try:
+            q.put_nowait((kind, data, time.monotonic()))
+        except asyncio.QueueFull:
+            pass
+
+    def _prune_stale_audio(
+        self,
+        pending_events: list[tuple[str, bytes, float]],
+        max_age_s: float = STALE_AUDIO_MAX_AGE_S,
+    ) -> None:
+        cutoff = time.monotonic() - max_age_s
+        if pending_events:
+            fresh_pending: list[tuple[str, bytes, float]] = []
+            for ev in pending_events:
+                kind, data, ts = self._unpack_event(ev)
+                if kind in ("audio", "end") and ts < cutoff:
+                    continue
+                fresh_pending.append((kind, data, ts))
+            pending_events[:] = fresh_pending
+
+        q = self._in_queue
+        if q is None or q.empty():
+            return
+        kept: list[tuple[str, bytes, float]] = []
+        while not q.empty():
+            try:
+                kind, data, ts = self._unpack_event(q.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+            if kind in ("audio", "end") and ts < cutoff:
+                continue
+            kept.append((kind, data, ts))
+        for it in kept:
+            try:
+                q.put_nowait(it)
+            except asyncio.QueueFull:
+                break
+
+    def _clear_queue(self) -> None:
+        q = self._in_queue
+        if q is None:
+            return
+        while not q.empty():
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -743,53 +964,72 @@ class PersistentLiveListenSession:
         self._thread.start()
         self._ready_evt.wait(timeout=2.0)
 
-    def stop(self) -> None:
+    def request_stop(self) -> None:
+        """Signal shutdown immediately without blocking, cancelling pending connect/recv/sleep."""
         self._stop_flag = True
-        loop = self._loop
-        q = self._in_queue
-        if loop is not None and q is not None and loop.is_running():
-            loop.call_soon_threadsafe(q.put_nowait, ("stop", b""))
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=3.0)
+
+        def _abort() -> None:
+            self._enqueue_nowait("stop", b"")
+            task = self._supervisor_task
+            if task is not None and not task.done():
+                task.cancel()
+
+        self._schedule_on_loop(_abort)
+
+    def stop(self) -> None:
+        self.request_stop()
+        thread = self._thread
+        if thread and thread.is_alive():
+            thread.join(timeout=2.5)
         self._thread = None
         self._loop = None
         self._in_queue = None
+        self._supervisor_task = None
 
     def feed_audio(self, pcm16k_chunk: bytes) -> None:
         if self._stop_flag or not pcm16k_chunk:
             return
-        loop = self._loop
-        q = self._in_queue
-        if loop is not None and q is not None and loop.is_running():
-            loop.call_soon_threadsafe(q.put_nowait, ("audio", pcm16k_chunk))
+        self._schedule_on_loop(self._enqueue_nowait, "audio", pcm16k_chunk)
 
     def end_utterance(self) -> None:
         if self._stop_flag:
             return
-        loop = self._loop
-        q = self._in_queue
-        if loop is not None and q is not None and loop.is_running():
-            loop.call_soon_threadsafe(q.put_nowait, ("end", b""))
+        self._schedule_on_loop(self._enqueue_nowait, "end", b"")
 
     def _emit_status(self, text: str) -> None:
         if self._on_status:
             self._on_status(text)
 
-    def _emit_error(self, exc: Exception) -> None:
-        if not self._on_error:
-            return
+    def _format_error(self, exc: Exception) -> str:
         helper = GeminiLiveClient(self._api_key, model=self._model)
-        self._on_error(helper._friendly_error(exc))
+        return helper._friendly_error(exc)
+
+    def _emit_error(self, exc: Exception) -> str:
+        friendly = self._format_error(exc)
+        if self._on_error:
+            self._on_error(friendly)
+        return friendly
 
     def _thread_main(self) -> None:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         self._loop = loop
         self._in_queue = asyncio.Queue()
-        self._ready_evt.set()
+
+        async def _run() -> None:
+            self._supervisor_task = asyncio.current_task()
+            self._ready_evt.set()
+            if self._stop_flag:
+                return
+            try:
+                await self._supervisor()
+            except asyncio.CancelledError:
+                pass
+
         try:
-            loop.run_until_complete(self._supervisor())
+            loop.run_until_complete(_run())
         finally:
+            self._supervisor_task = None
             try:
                 pending = asyncio.all_tasks(loop)
                 for t in pending:
@@ -801,7 +1041,7 @@ class PersistentLiveListenSession:
 
     async def _supervisor(self) -> None:
         assert self._in_queue is not None
-        pending_events: list[tuple[str, bytes]] = []
+        pending_events: list[tuple[str, bytes, float]] = []
         eager_connect = True
         quiet_connect = False
         backoff = 1.0
@@ -810,46 +1050,70 @@ class PersistentLiveListenSession:
             # If in standby (not eager_connect and nothing buffered), wait for first speech event
             if not eager_connect and not pending_events:
                 self._emit_status("长连接待机省流中（检测到语音秒连）")
-                kind, data = await self._in_queue.get()
+                kind, data, ts = self._unpack_event(await self._in_queue.get())
                 if kind == "stop":
                     return
                 if kind == "audio":
-                    pending_events.append((kind, data))
+                    pending_events.append((kind, data, ts))
                 else:
                     continue
 
-            eager_connect = False
+            self._prune_stale_audio(pending_events)
+            conn_start = time.monotonic()
             try:
                 reason = await self._run_one_connection(pending_events, quiet=quiet_connect)
                 quiet_connect = False
-                backoff = 1.0
-                if reason == "stop":
+                if reason == "stop" or self._stop_flag:
                     return
                 if reason == "standby":
                     # Warm standby: an idle socket is closed before the 120 s server timeout and a
                     # fresh one is opened right away, so the next callout never pays the ~2 s
                     # connect+setup cost. Idle sockets send no audio, so they cost no tokens.
+                    backoff = 1.0
                     eager_connect = True
                     quiet_connect = True
                     continue
                 if reason == "rotate":
+                    backoff = 1.0
                     eager_connect = True
                     continue
+                # Recoverable 'reconnect' (e.g. server closed cleanly): stay in eager warm mode
+                eager_connect = True
+                if (time.monotonic() - conn_start) >= 10.0:
+                    backoff = 1.0
+                else:
+                    jitter = random.uniform(0.0, min(0.3, backoff * 0.25))
+                    await asyncio.sleep(backoff + jitter)
+                    backoff = min(8.0, backoff * 2.0)
+            except asyncio.CancelledError:
+                return
             except Exception as exc:
                 if self._stop_flag:
                     return
-                self._emit_error(exc)
-                # Drop stale buffered audio if auth/policy error so we don't spam reconnect
-                err_l = str(exc).lower()
-                if "permission denied" in err_l or "spend cap" in err_l or "api key not valid" in err_l:
+                friendly = self._emit_error(exc)
+                if _is_fatal_live_error(exc):
                     pending_events.clear()
-                    await asyncio.sleep(5.0)
-                    continue
-                await asyncio.sleep(backoff)
+                    self._clear_queue()
+                    self._stop_flag = True
+                    if self._on_fatal_error:
+                        self._on_fatal_error(friendly)
+                    return
+                # Recoverable network/1006/1008-idle/1011 error: stay warm with jittered backoff
+                eager_connect = True
+                if (time.monotonic() - conn_start) >= 10.0:
+                    backoff = 1.0
+                jitter = random.uniform(0.0, min(0.5, backoff * 0.25))
+                await asyncio.sleep(backoff + jitter)
                 backoff = min(8.0, backoff * 2.0)
+                self._prune_stale_audio(pending_events)
 
-    async def _run_one_connection(self, pending_events: list[tuple[str, bytes]], quiet: bool = False) -> str:
+    async def _run_one_connection(
+        self,
+        pending_events: list[tuple[Any, ...]],
+        quiet: bool = False,
+    ) -> str:
         assert self._in_queue is not None
+        loop = asyncio.get_running_loop()
         headers = {"x-goog-api-key": self._api_key}
         if self._direction == "outgoing":
             setup_msg = build_outgoing_setup(
@@ -878,18 +1142,24 @@ class PersistentLiveListenSession:
             await ws.send(json.dumps(setup_msg))
             raw_ack = await asyncio.wait_for(ws.recv(), timeout=15.0)
             ack = json.loads(raw_ack)
-            if "error" in ack:
+            if isinstance(ack, dict) and ack.get("error"):
                 raise GcpApiError(redact_secret(str(ack["error"]), self._api_key))
 
             if not quiet:
                 self._emit_status(f"{self._model} 长连接已就绪（极速流式）")
 
+            self._prune_stale_audio(pending_events)  # type: ignore[arg-type]
+
             rotate_needed = asyncio.Event()
             stop_reason = {"value": "reconnect"}
             in_utterance = False
             completed_turns = 0
+            pending_turns = 0
+            last_end_t = 0.0
+            last_tx_t = loop.time()
 
             async def send_pcm_chunk(pcm_bytes: bytes) -> None:
+                nonlocal last_tx_t
                 for i in range(0, len(pcm_bytes), PCM_CHUNK_BYTES):
                     piece = pcm_bytes[i : i + PCM_CHUNK_BYTES]
                     msg = {
@@ -901,6 +1171,15 @@ class PersistentLiveListenSession:
                         }
                     }
                     await ws.send(json.dumps(msg))
+                    last_tx_t = loop.time()
+
+            async def send_audio_stream_end() -> None:
+                nonlocal last_tx_t, pending_turns, last_end_t
+                await ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
+                now_t = loop.time()
+                last_tx_t = now_t
+                last_end_t = now_t
+                pending_turns += 1
 
             async def flush_continuous_clock() -> None:
                 """Advance gemini-4-live-translate's internal lookahead clock with trailing silence.
@@ -918,30 +1197,61 @@ class PersistentLiveListenSession:
 
             # Drain any speech buffered while connecting
             while pending_events:
-                kind, data = pending_events.pop(0)
+                kind, data, ts = self._unpack_event(pending_events.pop(0))
                 if kind == "audio":
                     in_utterance = True
-                    await send_pcm_chunk(data)
+                    try:
+                        await send_pcm_chunk(data)
+                    except Exception:
+                        pending_events.insert(0, (kind, data, ts))
+                        raise
                 elif kind == "end" and in_utterance:
                     in_utterance = False
                     if self._model == "gemini-4-live-translate":
                         await flush_continuous_clock()
                     else:
-                        await ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
+                        await send_audio_stream_end()
 
             async def sender() -> None:
                 nonlocal in_utterance
                 while not self._stop_flag:
+                    now = loop.time()
                     if rotate_needed.is_set() and not in_utterance:
-                        stop_reason["value"] = "rotate"
+                        if pending_turns == 0 or (now - last_end_t) > self.PENDING_TURN_TIMEOUT_S:
+                            stop_reason["value"] = "rotate"
+                            await ws.close()
+                            return
+
+                    idle_remaining = self.IDLE_STANDBY_S - (now - last_tx_t)
+                    if idle_remaining <= 0:
+                        if not in_utterance:
+                            stop_reason["value"] = "standby"
+                            await ws.close()
+                            return
+                        # No audio arrived for an entire standby window despite open utterance
+                        in_utterance = False
+                        stop_reason["value"] = "standby"
                         await ws.close()
                         return
+
+                    wait_timeout = max(0.1, idle_remaining)
+                    if rotate_needed.is_set() and not in_utterance and pending_turns > 0:
+                        turn_wait = max(0.1, self.PENDING_TURN_TIMEOUT_S - (now - last_end_t) + 0.05)
+                        wait_timeout = min(wait_timeout, turn_wait)
+
                     try:
-                        kind, data = await asyncio.wait_for(
-                            self._in_queue.get(), timeout=self.IDLE_STANDBY_S
+                        kind, data, ts = self._unpack_event(
+                            await asyncio.wait_for(self._in_queue.get(), timeout=wait_timeout)
                         )
                     except asyncio.TimeoutError:
-                        if not in_utterance:
+                        now = loop.time()
+                        if rotate_needed.is_set() and not in_utterance:
+                            if pending_turns == 0 or (now - last_end_t) > self.PENDING_TURN_TIMEOUT_S:
+                                stop_reason["value"] = "rotate"
+                                await ws.close()
+                                return
+                        if (now - last_tx_t) >= self.IDLE_STANDBY_S:
+                            in_utterance = False
                             stop_reason["value"] = "standby"
                             await ws.close()
                             return
@@ -958,9 +1268,9 @@ class PersistentLiveListenSession:
                         try:
                             await send_pcm_chunk(data)
                         except Exception:
-                            # Re-queue chunk for seamless reconnect
-                            if sum(len(d) for _, d in pending_events) < self.MAX_PENDING_BYTES:
-                                pending_events.append((kind, data))
+                            # Re-queue chunk at the head for seamless reconnect without dropping first packet
+                            if sum(len(self._unpack_event(e)[1]) for e in pending_events) < self.MAX_PENDING_BYTES:
+                                pending_events.insert(0, (kind, data, ts))
                             raise
                     elif kind == "end":
                         if in_utterance:
@@ -968,10 +1278,10 @@ class PersistentLiveListenSession:
                             if self._model == "gemini-4-live-translate":
                                 await flush_continuous_clock()
                             else:
-                                await ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}}))
+                                await send_audio_stream_end()
 
             async def receiver() -> None:
-                nonlocal completed_turns
+                nonlocal completed_turns, pending_turns
                 in_parts: list[str] = []
                 out_parts: list[str] = []
                 detected_lang = ""
@@ -979,18 +1289,21 @@ class PersistentLiveListenSession:
                 speaking_audio = False
                 silent_audio_streak = 0
                 partial_shown = False
+                audio_emitted_in_turn = False
 
                 def _flush_turn() -> None:
-                    nonlocal detected_lang, completed_turns, partial_shown
+                    nonlocal detected_lang, completed_turns, partial_shown, pending_turns, audio_emitted_in_turn
+                    pending_turns = max(0, pending_turns - 1)
                     if partial_shown and self._on_partial:
                         self._on_partial("", "")
                     partial_shown = False
-                    orig = "".join(in_parts).strip()
-                    trans = "".join(out_parts).strip()
+                    orig = _join_and_trim_caption(in_parts, self.MAX_CAPTION_CHARS)
+                    trans = _join_and_trim_caption(out_parts, self.MAX_CAPTION_CHARS)
                     lang_final = detected_lang
                     in_parts.clear()
                     out_parts.clear()
                     detected_lang = ""
+                    audio_emitted_in_turn = False
                     if (not self._suppress_audio) and self._on_audio_turn_end:
                         self._on_audio_turn_end()
                     if (trans or orig) and self._on_turn_complete:
@@ -998,74 +1311,146 @@ class PersistentLiveListenSession:
                     completed_turns += 1
                     if not is_continuous_translate and completed_turns >= self.MAX_TURNS_PER_SESSION:
                         rotate_needed.set()
-                        self._in_queue.put_nowait(("rotate_check", b""))
+                    if rotate_needed.is_set():
+                        self._enqueue_nowait("rotate_check", b"")
 
-                async for raw in ws:
-                    data = json.loads(raw)
-                    if "error" in data:
-                        raise GcpApiError(redact_secret(str(data["error"]), self._api_key))
-                    if "goAway" in data:
-                        rotate_needed.set()
-                    in_t, out_t, aud, lang, done = parse_server_content(data, want_audio=True)
-                    if in_t:
-                        in_parts.append(in_t)
-                        silent_audio_streak = 0
-                    if out_t:
-                        out_parts.append(out_t)
-                        silent_audio_streak = 0
-                    if lang and not detected_lang:
-                        detected_lang = lang
-                    if (in_t or out_t) and self._on_partial:
-                        partial_shown = True
-                        self._on_partial("".join(in_parts).strip(), "".join(out_parts).strip())
+                try:
+                    async for raw in ws:
+                        try:
+                            data = json.loads(raw)
+                        except (ValueError, TypeError):
+                            continue
+                        if not isinstance(data, dict):
+                            continue
+                        if data.get("error"):
+                            raise GcpApiError(redact_secret(str(data["error"]), self._api_key))
+                        if "goAway" in data and data["goAway"] is not None:
+                            go_away = data["goAway"]
+                            time_left_s = (
+                                _parse_duration_s(go_away.get("timeLeft"))
+                                if isinstance(go_away, dict)
+                                else None
+                            )
+                            if time_left_s is not None:
+                                self._emit_status(
+                                    f"{self._model} 收到服务端轮换通知（剩余 {time_left_s:.1f}s），准备无缝切换"
+                                )
+                            rotate_needed.set()
+                            self._enqueue_nowait("rotate_check", b"")
 
-                    if aud:
-                        if is_continuous_translate:
-                            # gemini-4-live-translate streams continuous silent PCM padding and
-                            # rarely emits turnComplete; gate silence chunks so EchoGate releases
-                            # cleanly while waiting ~1.25s (5 silent chunks) before flushing text
-                            # so mid-sentence breaths never split a sentence in two.
-                            rms = _pcm16_rms_fast(aud)
-                            if rms >= 0.003:
-                                speaking_audio = True
-                                silent_audio_streak = 0
-                                if (not self._suppress_audio) and self._on_audio_chunk:
-                                    self._on_audio_chunk(aud)
-                            elif speaking_audio:
-                                silent_audio_streak += 1
-                                if silent_audio_streak == 1:
+                        in_t, out_t, aud, lang, done, interrupted = parse_server_content_ex(
+                            data, want_audio=True
+                        )
+                        if interrupted:
+                            in_parts.clear()
+                            out_parts.clear()
+                            detected_lang = ""
+                            pending_turns = 0
+                            speaking_audio = False
+                            silent_audio_streak = 0
+                            if partial_shown:
+                                partial_shown = False
+                                if self._on_partial:
+                                    self._on_partial("", "")
+                            if (not self._suppress_audio) and self._on_interrupted:
+                                audio_emitted_in_turn = False
+                                self._on_interrupted()
+                            elif audio_emitted_in_turn:
+                                audio_emitted_in_turn = False
+                                if (not self._suppress_audio) and self._on_audio_turn_end:
+                                    self._on_audio_turn_end()
+                            if rotate_needed.is_set():
+                                self._enqueue_nowait("rotate_check", b"")
+                            continue
+
+                        if in_t:
+                            in_parts.append(in_t)
+                            if sum(len(p) for p in in_parts) > self.MAX_CAPTION_CHARS * 2:
+                                in_parts[:] = [_join_and_trim_caption(in_parts, self.MAX_CAPTION_CHARS)]
+                            silent_audio_streak = 0
+                        if out_t:
+                            out_parts.append(out_t)
+                            if sum(len(p) for p in out_parts) > self.MAX_CAPTION_CHARS * 2:
+                                out_parts[:] = [_join_and_trim_caption(out_parts, self.MAX_CAPTION_CHARS)]
+                            silent_audio_streak = 0
+                        if lang and not detected_lang:
+                            detected_lang = lang
+                        if (in_t or out_t) and self._on_partial:
+                            partial_shown = True
+                            self._on_partial(
+                                _join_and_trim_caption(in_parts, self.MAX_CAPTION_CHARS),
+                                _join_and_trim_caption(out_parts, self.MAX_CAPTION_CHARS),
+                            )
+
+                        if aud:
+                            if is_continuous_translate:
+                                # gemini-4-live-translate streams continuous silent PCM padding and
+                                # rarely emits turnComplete; gate silence chunks so EchoGate releases
+                                # cleanly while waiting ~1.25s (5 silent chunks) before flushing text
+                                # so mid-sentence breaths never split a sentence in two.
+                                rms = _pcm16_rms_fast(aud)
+                                if rms >= 0.003:
+                                    speaking_audio = True
+                                    silent_audio_streak = 0
                                     if (not self._suppress_audio) and self._on_audio_chunk:
+                                        audio_emitted_in_turn = True
                                         self._on_audio_chunk(aud)
-                                elif silent_audio_streak == 2:
-                                    if (not self._suppress_audio) and self._on_audio_turn_end:
-                                        self._on_audio_turn_end()
-                                elif silent_audio_streak >= 5:
-                                    speaking_audio = False
-                                    silent_audio_streak = 0
-                                    _flush_turn()
-                            elif in_parts or out_parts:
-                                silent_audio_streak += 1
-                                if silent_audio_streak >= 5:
-                                    silent_audio_streak = 0
-                                    _flush_turn()
-                        else:
-                            if (not self._suppress_audio) and self._on_audio_chunk:
-                                self._on_audio_chunk(aud)
+                                elif speaking_audio:
+                                    silent_audio_streak += 1
+                                    if silent_audio_streak == 1:
+                                        if (not self._suppress_audio) and self._on_audio_chunk:
+                                            audio_emitted_in_turn = True
+                                            self._on_audio_chunk(aud)
+                                    elif silent_audio_streak == 2:
+                                        audio_emitted_in_turn = False
+                                        if (not self._suppress_audio) and self._on_audio_turn_end:
+                                            self._on_audio_turn_end()
+                                    elif silent_audio_streak >= 5:
+                                        speaking_audio = False
+                                        silent_audio_streak = 0
+                                        _flush_turn()
+                                elif in_parts or out_parts:
+                                    silent_audio_streak += 1
+                                    if silent_audio_streak >= 5:
+                                        silent_audio_streak = 0
+                                        _flush_turn()
+                            else:
+                                if (not self._suppress_audio) and self._on_audio_chunk:
+                                    audio_emitted_in_turn = True
+                                    self._on_audio_chunk(aud)
 
-                    if done:
-                        speaking_audio = False
-                        silent_audio_streak = 0
-                        _flush_turn()
+                        if done:
+                            speaking_audio = False
+                            silent_audio_streak = 0
+                            _flush_turn()
+                finally:
+                    if partial_shown:
+                        partial_shown = False
+                        if self._on_partial:
+                            self._on_partial("", "")
+                    if audio_emitted_in_turn:
+                        audio_emitted_in_turn = False
+                        if (not self._suppress_audio) and self._on_audio_turn_end:
+                            self._on_audio_turn_end()
 
             send_task = asyncio.create_task(sender())
             recv_task = asyncio.create_task(receiver())
-            done_tasks, pending_tasks = await asyncio.wait(
-                {send_task, recv_task}, return_when=asyncio.FIRST_COMPLETED
-            )
+            try:
+                done_tasks, pending_tasks = await asyncio.wait(
+                    {send_task, recv_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+            except BaseException:
+                for t in (send_task, recv_task):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(send_task, recv_task, return_exceptions=True)
+                raise
             for t in pending_tasks:
                 t.cancel()
             await asyncio.gather(*pending_tasks, return_exceptions=True)
             for t in done_tasks:
+                if t.cancelled():
+                    continue
                 exc = t.exception()
                 if exc is not None and stop_reason["value"] not in ("stop", "standby", "rotate"):
                     raise exc
