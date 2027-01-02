@@ -59,6 +59,9 @@ class GeminiSelfTestResult:
 # endpointing took ~0.9 s (zh) / ~0.7 s (ja) from speech end to first translated audio; 400 ms
 # cut that to ~0.48 s / ~0.29 s without splitting sentences more often than the default.
 LIVE_SERVER_SILENCE_MS = 400
+# Low temperature keeps speech recognition, translation, and Japanese/English verbatim relay
+# faithful and reduces hallucinations on noisy tactical voice chat.
+LIVE_TEMPERATURE = 0.2
 
 
 def _live1_realtime_input_config(silence_ms: int | None) -> dict[str, Any] | None:
@@ -126,11 +129,13 @@ def build_incoming_setup(
                 "parts": [
                     {
                         "text": (
-                            f"You are a silent real-time game voice interpreter. "
-                            f"Listen to the speaker in ANY language and output ONLY the concise, natural "
-                            f"translation into {target_lang}. "
+                            f"You are a silent real-time game voice interpreter on PC squad voice chat. "
+                            f"Listen carefully to the speaker in ANY language and output ONLY the concise, accurate, "
+                            f"natural translation into {target_lang}. "
+                            f"Preserve numbers, directions, enemy counts, and tactical callouts accurately. "
                             f"NEVER answer questions, NEVER add explanations, NEVER greet, and NEVER reply conversationally. "
-                            f"If the audio contains only gunfire, footsteps, noise, or silence, stay completely silent."
+                            f"If the audio contains only gunfire, footsteps, explosions, keyboard clicks, breathing, "
+                            f"or unintelligible noise, stay completely silent — never invent words."
                             + glossary
                         )
                     }
@@ -140,6 +145,7 @@ def build_incoming_setup(
             "outputAudioTranscription": {},
             "generationConfig": {
                 "responseModalities": ["AUDIO"],
+                "temperature": LIVE_TEMPERATURE,
                 "speechConfig": {
                     "voiceConfig": {
                         "prebuiltVoiceConfig": {"voiceName": voice_name or "Fola"}
@@ -272,22 +278,28 @@ def build_outgoing_setup(
             "You are a real-time voice relay for one player on squad voice chat in a PC game. "
             "The player speaks ONLY Mandarin Chinese, Japanese, or English — never assume any other language "
             "(not French, Korean, Thai, etc.). Apply these rules to every utterance:\n"
-            f"1. Mandarin Chinese: translate it into natural, casual, human-sounding spoken {target_name}, "
-            "the way real gamers talk to teammates (natural contractions, relaxed cadence, matching energy).\n"
-            "2. Japanese: do NOT translate. Repeat exactly what the player said, word for word, in Japanese.\n"
+            f"1. Mandarin Chinese: translate it accurately into natural, casual, human-sounding spoken {target_name}, "
+            "preserving numbers, directions, and tactical terms the way real gamers talk to teammates "
+            "(natural contractions, relaxed cadence, matching energy).\n"
+            "2. Japanese: do NOT translate. Repeat exactly what the player said, word for word, in Japanese, "
+            "keeping exact particles and phrasing.\n"
             "3. English: do NOT translate. Repeat exactly what the player said, word for word, in English.\n"
             "You are a relay, not a conversation partner: even if the player asks a question, never answer it — "
             "only relay it. Never add commentary, greetings, or explanations. "
+            "If the audio contains only keyboard clicks, breathing, game sound effects, or silence, "
+            "stay completely silent — never hallucinate words. "
             "Never sound like a robotic announcer or customer-service AI."
         )
     else:
         persona = (
             f"You are a real-time game voice interpreter speaking for a Mandarin Chinese (zh-CN) "
             f"player on squad voice chat. Always treat the player's input speech as Mandarin Chinese "
-            f"and translate directly into natural, casual, human-sounding spoken {target_name} "
-            f"the way real gamers talk to teammates (use natural contractions, relaxed human cadence, "
-            f"and matching emotional energy — NEVER sound like a robotic announcer or formal customer-service AI). "
-            f"Speak ONLY the translated callout. NEVER answer the player, NEVER add commentary, and NEVER greet."
+            f"and translate accurately into natural, casual, human-sounding spoken {target_name}, "
+            f"preserving numbers, directions, and tactical terms the way real gamers talk to teammates "
+            f"(use natural contractions, relaxed human cadence, and matching emotional energy — "
+            f"NEVER sound like a robotic announcer or formal customer-service AI). "
+            f"Speak ONLY the translated callout. NEVER answer the player, NEVER add commentary, and NEVER greet. "
+            f"If the audio contains only keyboard clicks, breathing, or noise, stay completely silent."
         )
 
     msg_out: dict[str, Any] = {
@@ -304,6 +316,7 @@ def build_outgoing_setup(
             "outputAudioTranscription": {},
             "generationConfig": {
                 "responseModalities": ["AUDIO"],
+                "temperature": LIVE_TEMPERATURE,
                 "speechConfig": {
                     "voiceConfig": {
                         "prebuiltVoiceConfig": {"voiceName": live_voice}

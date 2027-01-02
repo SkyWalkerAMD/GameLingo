@@ -37,6 +37,12 @@ GameLingo 是面向 Windows 的全游戏通用实时双向语音同传桌面工�
 - **自动会话轮换**：累计完成 12 轮对话或收到服务端 `GoAway` 信号时，在句间无缝轮换新会话，防止长对话上下文膨胀拉高输入 token 账单。
 - **流式字幕（v0.14.0 起，仅听译）**：`PersistentLiveListenSession(on_partial=...)` 每收到一段 `inputTranscription` / `outputTranscription` 就回调一次「到目前为止的原文、译文」，整句结束（`_flush_turn`）时先回调一次空串清掉流式行，再回调 `on_turn_complete`。UI 线程 `_poll_ui_queue` 每 25 ms 只取最新一条流式更新（`subtitle_live`），`SubtitleOverlay.set_live_entry()` 只改已有 Label 的文字、不重建整个浮窗；`push_entry()` 写入正式字幕时替换流式行；流式行 10 秒没有更新会自动移除（断线兜底）。
 
+- **线程安全音频引擎（`_PortAudioManager`）与前端语音增强（v0.15.0 起）**：
+  - `AudioResampler`：跨 50 ms 分块保持 31 阶 Blackman-sinc 抗混叠滤波尾与连续相位（48 kHz → 16 kHz 采用精确 3:1 抽取，消除分块边界 20 Hz 咔哒声）；5.1 / 7.1 环绕声回环自动丢弃 LFE 低音炮通道（通道 3）并提高中置/左右声道权重，防止爆炸低频淹没队友语音。
+  - `LoopbackFrameAssembler`：WASAPI 回环短读时保留半帧音频，仅在真正静音空闲（≥ 90 ms）时对尾帧补零并输出静音帧，消除句中偶发丢字。
+  - `HighPassFilter`（85 Hz 二阶 Butterworth）+ 自适应底噪跟踪 `VoicePreProcessor`：听译回环增加 85 Hz 高通滤除爆炸/引擎底噪；麦克风 AGC 自适应跟踪环境底噪，词间停顿不再把风扇/呼吸声拉大到 4× 增益；`StreamingVadSegmenter` 在说话过程中保持 Silero VAD RNN 状态连续。
+  - `gemini-live-1` 听译与说译均使用 `temperature = 0.2` 与扩充后的中/日/英战术术语词表，降低嘈杂环境下的幻听与转述漂移。
+
 ## 线程安全音频引擎（`_PortAudioManager`）
 
 - Windows 下的 PortAudio `Pa_Initialize()` / `Pa_Terminate()` 非线程安全；并发创建多个 `PyAudio()` 实例会触发 `pa_front.c:233` 断言崩溃。

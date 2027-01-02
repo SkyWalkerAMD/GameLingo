@@ -2,6 +2,25 @@
 
 所有日期均按 **Asia/Tokyo (UTC+9 / JST)** 记录。
 
+## [0.15.0] - 2027-01-02
+
+### Fixed
+- **修复听译 WASAPI 回环偶发丢字 bug**：以前 `StreamingLoopbackListener` 在 50 ms 轮询周期内遇到回环短读（不足整帧 1600 字节）时会调用 `buf_16k.clear()` 清掉已收到的半帧真实音频并塞入 50 ms 静音，导致队友说话句中偶发缺字。新增 `LoopbackFrameAssembler` 跨轮询保留半帧音频，仅在真正静音空闲（≥ 90 ms）时对尾帧补零输出，不再丢字。
+- **消除重采样分块边界咔哒声（`AudioResampler`）**：旧版逐块零填充 15 阶 FIR + 线性插值会在每 50 ms 边界产生 20 Hz 咔哒畸变。新增有状态 `AudioResampler`，跨块保持 31 阶 Blackman-sinc 抗混叠滤波尾与连续相位；48 kHz → 16 kHz 采用精确 3:1 整数抽取，44.1 kHz → 16 kHz 保持连续分数相位。
+- **5.1 / 7.1 环绕声回环下混优化**：丢弃 LFE 低音炮通道（通道 3，爆炸/重低音）并提高左右/中置人声权重，不再把 8 声道平均稀释 1/8。
+
+### Improved
+- **85 Hz 二阶 Butterworth 高通滤波 + 自适应底噪 AGC**：
+  - 听译回环新增 `HighPassFilter`（85 Hz，仅高通不加 AGC），在进入 Silero VAD 与 Gemini Live 前滤除爆炸/引擎超低频轰鸣。
+  - `VoicePreProcessor` 升级为 85 Hz 二阶 Butterworth 高通 + 自适应底噪跟踪（`_noise_est`），词间停顿时不再把风扇/呼吸底噪拉高到 4× 增益。
+  - `StreamingVadSegmenter` 在说话过程中始终把轻辅音帧送入 Silero VAD，保持 RNN 状态连续。
+- **模型识别与转述保真度优化**：
+  - `gemini-live-1` 听译与说译 `generationConfig` 新增 `temperature = 0.2`，减少嘈杂环境下的幻听与日/英原样转述漂移。
+  - 扩充 `GAME_PRESETS["通用 (Generic)"]` 战术术语词表（新增中/日/英常见报点词如 `残血`、`架枪`、`封烟`、`拉我`、`突っ込む`、`回復`、`bounty`、`sniper`、`knocked` 等），并加强噪声静默提示词约束。
+- **实测验证**（48 kHz 立体声 SAPI 音频经 `AudioResampler` + `VoicePreProcessor` 流入 `PersistentLiveSession`）：
+  - 正常中文、轻声（22% 音量）+ 25% 40 Hz 低频轰鸣中文、日文原样转述、英文原样转述 **4/4 一字不差**（`残血/架枪/封烟/拉人` 全命中，日文 `気をつけて` 不再漂移为 `気につけて`）。
+  - 新增 4 项单元测试（重采样无边界突变、7.1 去 LFE 保中置、回环短读不丢字、85 Hz 高通与自适应底噪防抽吸）并扩展 Live 配置断言，全部 49 项单元测试通过，4 项变异验证均按预期失败并恢复通过。
+
 ## [0.14.0] - 2027-01-02
 
 ### Added

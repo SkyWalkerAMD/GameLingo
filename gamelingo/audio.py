@@ -10,6 +10,7 @@ go through the single serialized `_PortAudioManager`.
 from __future__ import annotations
 
 import collections
+import math
 import queue
 import threading
 import time
@@ -125,52 +126,217 @@ def pcm16_rms(pcm16_bytes: bytes) -> float:
     return float(np.sqrt(np.mean(f * f)))
 
 
-def _lowpass_antialias(mono: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
-    """Apply a lightweight windowed-sinc low-pass FIR filter before downsampling."""
-    if src_rate <= dst_rate or mono.size < 16:
-        return mono
-    # Cutoff at 0.42 * dst_rate (e.g. 6.72 kHz for 16 kHz target) to suppress Nyquist aliasing
-    fc = 0.42 * (dst_rate / float(src_rate))
-    num_taps = 15
+def _downmix_to_mono(samples: np.ndarray, src_channels: int) -> np.ndarray:
+    """Downmix interleaved PCM float32 samples to mono.
+
+    For 5.1/7.1 surround (ch >= 6, standard Windows FL/FR/FC/LFE/BL/BR/... order), drops the
+    LFE subwoofer channel (index 3) and weights FL/FR/Center cleanly so explosion bass does not
+    drown teammate dialogue and silent rear channels do not dilute voice level.
+    """
+    ch = max(1, int(src_channels))
+    usable = (samples.size // ch) * ch
+    if usable == 0:
+        return np.zeros((0,), dtype=np.float32)
+    if ch == 1:
+        return samples[:usable]
+    frames = samples[:usable].reshape(-1, ch)
+    if ch == 2:
+        return (frames[:, 0] + frames[:, 1]) * np.float32(0.5)
+    if ch >= 6:
+        mono = (
+            frames[:, 0] * np.float32(0.32)
+            + frames[:, 1] * np.float32(0.32)
+            + frames[:, 2] * np.float32(0.45)
+        )
+        # Skip index 3 (LFE subwoofer) and fold surround channels softly
+        for idx in range(4, ch):
+            mono = mono + frames[:, idx] * np.float32(0.12)
+        return np.clip(mono, -32768.0, 32767.0)
+    return frames.mean(axis=1)
+
+
+def _design_antialias_fir(src_rate: int, dst_rate: int, num_taps: int = 31) -> np.ndarray:
+    """Design a Blackman-windowed sinc low-pass FIR filter for anti-aliased decimation."""
+    fc = 0.45 * (dst_rate / float(src_rate))
     half = num_taps // 2
     n = np.arange(-half, half + 1, dtype=np.float32)
-    h = np.sinc(2.0 * fc * n) * np.hamming(num_taps).astype(np.float32)
+    h = np.sinc(2.0 * fc * n) * np.blackman(num_taps).astype(np.float32)
     h_sum = float(np.sum(h))
     if h_sum != 0.0:
         h /= h_sum
+    return h.astype(np.float32)
+
+
+def _lowpass_antialias(mono: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
+    """Apply a windowed-sinc low-pass FIR filter before downsampling (stateless one-shot)."""
+    if src_rate <= dst_rate or mono.size < 16:
+        return mono
+    h = _design_antialias_fir(src_rate, dst_rate, num_taps=15)
     return np.convolve(mono, h, mode="same").astype(np.float32)
 
 
-class VoicePreProcessor:
-    """Stateful studio-style mic conditioner: click-free rumble/DC filter + soft speech AGC.
+class AudioResampler:
+    """Stateful click-free downmixer & resampler for continuous 50 ms streaming chunks.
 
-    - Removes DC offset & low-frequency desk/fan rumble (< ~70 Hz) via O(N) moving-average HPF
-      with overlap state (zero clicks across 50 ms chunks).
-    - Boosts quiet wireless headset microphones toward target RMS (~0.14 / -17 dBFS) ONLY when
-      above noise_floor (never pumps quiet room hiss), with fast shout attack and tanh soft limiter.
+    Maintains overlap-save FIR filter tail and continuous sample phase across chunks, avoiding
+    the 20 Hz chunk-boundary clicks caused by stateless per-chunk zero-padded convolution.
+    Uses exact integer decimation for common Windows rates (e.g. 48 kHz -> 16 kHz = 3:1).
+    """
+
+    def __init__(self, src_rate: int, src_channels: int, dst_rate: int = 16000) -> None:
+        self.src_rate = max(8000, int(src_rate))
+        self.src_channels = max(1, int(src_channels))
+        self.dst_rate = max(8000, int(dst_rate))
+        self._h: np.ndarray | None = None
+        if self.src_rate > self.dst_rate:
+            self._h = _design_antialias_fir(self.src_rate, self.dst_rate, num_taps=31)
+        self._int_ratio = (
+            self.src_rate // self.dst_rate
+            if (self.src_rate >= self.dst_rate and self.src_rate % self.dst_rate == 0)
+            else 0
+        )
+        self._step = self.src_rate / float(self.dst_rate)
+        self.reset()
+
+    def reset(self) -> None:
+        if self._h is not None:
+            self._fir_tail = np.zeros(self._h.size - 1, dtype=np.float32)
+        else:
+            self._fir_tail = np.zeros((0,), dtype=np.float32)
+        self._decim_offset = 0
+        self._frac_pos = 0.0
+        self._prev_sample: float | None = None
+
+    def process(self, raw_bytes: bytes) -> bytes:
+        if not raw_bytes:
+            return b""
+        samples = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32)
+        mono = _downmix_to_mono(samples, self.src_channels)
+        if mono.size == 0:
+            return b""
+        if self.src_rate == self.dst_rate:
+            return np.clip(mono, -32768.0, 32767.0).astype(np.int16).tobytes()
+
+        if self._h is not None:
+            ext = np.concatenate([self._fir_tail, mono])
+            filtered = np.convolve(ext, self._h, mode="valid").astype(np.float32)
+            self._fir_tail = ext[-(self._h.size - 1) :].copy()
+        else:
+            filtered = mono
+
+        if self._int_ratio > 1:
+            r = self._int_ratio
+            out = filtered[self._decim_offset :: r]
+            rem = (filtered.size - self._decim_offset) % r
+            self._decim_offset = (r - rem) % r
+            return np.clip(out, -32768.0, 32767.0).astype(np.int16).tobytes()
+
+        # Non-integer rate (e.g. 44.1 kHz -> 16 kHz): continuous phase linear interpolation
+        if self._prev_sample is None:
+            work = filtered
+            pos = self._frac_pos
+        else:
+            work = np.concatenate([np.array([self._prev_sample], dtype=np.float32), filtered])
+            pos = self._frac_pos + 1.0
+        n = work.size
+        if n < 2 or pos > n - 1:
+            self._prev_sample = float(work[-1])
+            self._frac_pos = max(0.0, pos - (n - 1))
+            return b""
+        count = int(math.floor((n - 1 - pos) / self._step)) + 1
+        positions = pos + np.arange(count, dtype=np.float64) * self._step
+        idx0 = np.floor(positions).astype(np.int64)
+        frac = (positions - idx0).astype(np.float32)
+        idx1 = np.minimum(idx0 + 1, n - 1)
+        out = work[idx0] * (1.0 - frac) + work[idx1] * frac
+        next_pos = float(positions[-1] + self._step) if count > 0 else pos
+        self._frac_pos = next_pos - (n - 1)
+        self._prev_sample = float(work[-1])
+        return np.clip(out, -32768.0, 32767.0).astype(np.int16).tobytes()
+
+
+class HighPassFilter:
+    """Stateful 2nd-order Butterworth high-pass biquad filter (default 85 Hz at 16 kHz).
+
+    Strips DC offset, PC fan hum, desk thumps, and sub-bass game explosion rumble cleanly
+    without touching human speech formants.
+    """
+
+    def __init__(self, cutoff_hz: float = 85.0, sample_rate: int = 16000) -> None:
+        sr = max(8000.0, float(sample_rate))
+        fc = max(10.0, min(sr * 0.4, float(cutoff_hz)))
+        w0 = 2.0 * math.pi * fc / sr
+        cos_w0 = math.cos(w0)
+        alpha = math.sin(w0) / math.sqrt(2.0)  # Q = 1/sqrt(2) Butterworth
+        a0 = 1.0 + alpha
+        self._b0 = ((1.0 + cos_w0) * 0.5) / a0
+        self._b1 = (-(1.0 + cos_w0)) / a0
+        self._b2 = ((1.0 + cos_w0) * 0.5) / a0
+        self._a1 = (-2.0 * cos_w0) / a0
+        self._a2 = (1.0 - alpha) / a0
+        self._z1 = 0.0
+        self._z2 = 0.0
+
+    def reset(self) -> None:
+        self._z1 = 0.0
+        self._z2 = 0.0
+
+    def process_float(self, x: np.ndarray) -> np.ndarray:
+        if x.size == 0:
+            return x
+        b0, b1, b2, a1, a2 = self._b0, self._b1, self._b2, self._a1, self._a2
+        z1, z2 = self._z1, self._z2
+        out = np.empty_like(x, dtype=np.float32)
+        for i, xi in enumerate(x.tolist()):
+            yi = b0 * xi + z1
+            z1 = b1 * xi - a1 * yi + z2
+            z2 = b2 * xi - a2 * yi
+            out[i] = yi
+        self._z1 = z1
+        self._z2 = z2
+        return out
+
+    def process(self, pcm16: bytes) -> bytes:
+        if not pcm16:
+            return b""
+        x = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
+        y = self.process_float(x)
+        return np.clip(y * 32767.0, -32768.0, 32767.0).astype(np.int16).tobytes()
+
+
+class VoicePreProcessor:
+    """Stateful studio-style mic conditioner: 85 Hz Butterworth HPF + adaptive-floor soft AGC.
+
+    - Removes DC offset & low-frequency desk/fan rumble (< 85 Hz) via stateful 2nd-order
+      Butterworth high-pass filter (zero clicks across 50 ms chunks).
+    - Tracks an adaptive ambient noise floor so steady PC fan / breathing pauses between words
+      are NOT pumped up to 4x gain; boosts quiet speech smoothly toward ~0.14 RMS (-17 dBFS)
+      with fast shout attack and tanh soft limiter.
     """
 
     def __init__(
         self,
         *,
         sample_rate: int = 16000,
-        hpf_window: int = 141,
+        hpf_cutoff_hz: float = 85.0,
+        hpf_window: int = 141,  # retained for backwards-compatible signature
         target_rms: float = 0.14,
         noise_floor: float = 0.006,
         max_gain: float = 4.0,
         min_gain: float = 0.65,
     ) -> None:
         self._sample_rate = max(8000, int(sample_rate))
-        self._win = max(15, int(hpf_window))
+        self._hpf = HighPassFilter(cutoff_hz=hpf_cutoff_hz, sample_rate=self._sample_rate)
         self.target_rms = float(target_rms)
         self.noise_floor = float(noise_floor)
         self.max_gain = float(max_gain)
         self.min_gain = float(min_gain)
-        self._tail = np.zeros(self._win - 1, dtype=np.float32)
+        self._noise_est = float(noise_floor)
         self._gain = 1.0
 
     def reset(self) -> None:
-        self._tail = np.zeros(self._win - 1, dtype=np.float32)
+        self._hpf.reset()
+        self._noise_est = float(self.noise_floor)
         self._gain = 1.0
 
     def process(self, pcm16_16k: bytes) -> bytes:
@@ -180,20 +346,16 @@ class VoicePreProcessor:
         if x.size == 0:
             return b""
 
-        # Overlap-save O(N) causal DC + low-frequency rumble remover
-        w = self._win
-        ext = np.concatenate([self._tail, x])
-        cs = np.empty(ext.size + 1, dtype=np.float32)
-        cs[0] = 0.0
-        np.cumsum(ext, out=cs[1:])
-        low = (cs[w:] - cs[:-w]) / float(w)
-        y = x - low
-        self._tail = ext[-(w - 1) :].copy()
+        y = self._hpf.process_float(x)
 
-        # Speech-aware soft AGC (quiet room stays at 1.0x, voice rises smoothly toward target_rms)
+        # Adaptive ambient noise-floor tracker prevents pumping steady fan/room hiss between words
         rms = float(np.sqrt(np.mean(y * y)))
-        if rms < self.noise_floor:
-            self._gain = self._gain * 0.92 + 1.0 * 0.08
+        if rms < self._noise_est * 1.8:
+            self._noise_est = min(0.025, max(0.002, self._noise_est * 0.94 + rms * 0.06))
+
+        speech_gate = max(self.noise_floor, self._noise_est * 2.2)
+        if rms < speech_gate:
+            self._gain = self._gain * 0.90 + 1.0 * 0.10
         else:
             desired = min(self.max_gain, max(self.min_gain, self.target_rms / rms))
             if desired < self._gain:
@@ -217,11 +379,9 @@ def downmix_and_resample_pcm16(
     if not raw_bytes:
         return b""
     samples = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32)
-    ch = max(1, int(src_channels))
-    usable = (samples.size // ch) * ch
-    if usable == 0:
+    mono = _downmix_to_mono(samples, src_channels)
+    if mono.size == 0:
         return b""
-    mono = samples[:usable].reshape(-1, ch).mean(axis=1)
     if src_rate != dst_rate and mono.size > 1:
         if src_rate > dst_rate:
             mono = _lowpass_antialias(mono, src_rate, dst_rate)
@@ -525,10 +685,10 @@ class StreamingVadSegmenter:
     def feed(self, pcm16_16k_frame: bytes) -> list[tuple[str, bytes]]:
         rms = pcm16_rms(pcm16_16k_frame)
         if self.neural_active and self._neural_detector is not None:
-            if rms < 0.0015:
+            if (not self._streaming) and rms < 0.0015:
                 prob = 0.0
                 self._zero_silence_frames += 1
-                if not self._streaming and self._zero_silence_frames == 12:
+                if self._zero_silence_frames == 12:
                     self._neural_detector.reset()
             else:
                 self._zero_silence_frames = 0
@@ -595,6 +755,49 @@ class StreamingVadSegmenter:
             self._neural_detector.reset()
 
 
+class LoopbackFrameAssembler:
+    """Reassembles irregular WASAPI loopback reads into exact 50 ms 16 kHz frames without dropping audio.
+
+    WASAPI loopback pauses delivery when the playback endpoint is silent, and during active playback
+    can deliver slightly fewer than 50 ms of frames on a poll tick. Unlike clearing the partial buffer
+    (which drops syllables mid-word), this class keeps partial audio across polls and only pads/emits
+    silence after a genuine idle gap (idle_timeout_s) with zero new bytes.
+    """
+
+    def __init__(self, frame_bytes: int = 1600, idle_timeout_s: float = 0.09) -> None:
+        self.frame_bytes = max(2, int(frame_bytes))
+        self.idle_timeout_s = max(0.05, float(idle_timeout_s))
+        self._buf = bytearray()
+        self._silent = bytes(self.frame_bytes)
+        self._last_audio_t: float | None = None
+
+    def push_audio(self, pcm16k: bytes, now: float) -> list[bytes]:
+        if not pcm16k:
+            return []
+        self._last_audio_t = now
+        self._buf.extend(pcm16k)
+        out: list[bytes] = []
+        while len(self._buf) >= self.frame_bytes:
+            out.append(bytes(self._buf[: self.frame_bytes]))
+            del self._buf[: self.frame_bytes]
+        return out
+
+    def on_idle_tick(self, now: float) -> list[bytes]:
+        """Called on a 50 ms tick when no new loopback audio was available."""
+        if self._last_audio_t is not None and (now - self._last_audio_t) < self.idle_timeout_s:
+            return []
+        if self._buf:
+            # Preserve any trailing real speech by zero-padding once instead of discarding it
+            padded = bytes(self._buf) + bytes(self.frame_bytes - len(self._buf))
+            self._buf.clear()
+            return [padded]
+        return [self._silent]
+
+    def reset(self) -> None:
+        self._buf.clear()
+        self._last_audio_t = None
+
+
 class StreamingLoopbackListener:
     """WASAPI loopback capture streaming live speech chunks with optional EchoGate."""
 
@@ -640,15 +843,16 @@ class StreamingLoopbackListener:
             return
         stream = None
         was_blocked = False
-        frame_bytes_16k = 1600  # 50 ms at 16 kHz, 16-bit mono PCM
-        silent_frame_16k = bytes(frame_bytes_16k)
-        buf_16k = bytearray()
+        assembler = LoopbackFrameAssembler(frame_bytes=1600, idle_timeout_s=0.09)
+        hpf = HighPassFilter(cutoff_hz=85.0, sample_rate=16000)
 
         def _process_frame(frame_16k: bytes) -> None:
             nonlocal was_blocked
             gate = self._echo_gate
             if gate is not None and gate.is_blocked():
                 if not was_blocked:
+                    assembler.reset()
+                    hpf.reset()
                     for kind, _data in self._segmenter.flush():
                         if kind == "end":
                             self._on_end()
@@ -668,6 +872,7 @@ class StreamingLoopbackListener:
             src_rate = max(8000, self._device.default_sample_rate)
             src_ch = max(1, min(8, self._device.max_input_channels))
             chunk_frames = max(256, int(src_rate * 0.05))
+            resampler = AudioResampler(src_rate, src_ch, dst_rate=16000)
 
             stream = _PA_MANAGER.open_stream(
                 format=pyaudio.paInt16,
@@ -698,16 +903,12 @@ class StreamingLoopbackListener:
                             except OSError:
                                 raw = b""
                             if raw:
-                                buf_16k.extend(downmix_and_resample_pcm16(raw, src_rate, src_ch, 16000))
-                        if len(buf_16k) >= frame_bytes_16k:
-                            frame = bytes(buf_16k[:frame_bytes_16k])
-                            del buf_16k[:frame_bytes_16k]
-                            _process_frame(frame)
+                                pcm16k = hpf.process(resampler.process(raw))
+                                for frame in assembler.push_audio(pcm16k, now):
+                                    _process_frame(frame)
                         else:
-                            # WASAPI loopback pauses delivery when endpoint is silent;
-                            # feed a 50 ms silent tick so VAD flushes cleanly and stop() never hangs.
-                            buf_16k.clear()
-                            _process_frame(silent_frame_16k)
+                            for frame in assembler.on_idle_tick(now):
+                                _process_frame(frame)
                     continue
 
                 last_tick_t = time.monotonic()
@@ -718,13 +919,12 @@ class StreamingLoopbackListener:
                         self._on_error(f"回环读取中断：{exc}")
                     break
 
-                pcm16k = downmix_and_resample_pcm16(raw, src_rate, src_ch, 16000)
+                pcm16k = hpf.process(resampler.process(raw))
                 if not pcm16k:
                     continue
-                buf_16k.extend(pcm16k)
-                while len(buf_16k) >= frame_bytes_16k and not self._stop_event.is_set():
-                    frame = bytes(buf_16k[:frame_bytes_16k])
-                    del buf_16k[:frame_bytes_16k]
+                for frame in assembler.push_audio(pcm16k, last_tick_t):
+                    if self._stop_event.is_set():
+                        break
                     _process_frame(frame)
 
             for kind, _data in self._segmenter.flush():
@@ -787,6 +987,7 @@ class StreamingMicListener:
             src_rate = max(8000, self._device.default_sample_rate)
             src_ch = max(1, min(2, self._device.max_input_channels))
             chunk_frames = max(256, int(src_rate * 0.05))
+            resampler = AudioResampler(src_rate, src_ch, dst_rate=16000)
 
             stream = _PA_MANAGER.open_stream(
                 format=pyaudio.paInt16,
@@ -808,6 +1009,7 @@ class StreamingMicListener:
                 if gate is not None and gate.is_blocked():
                     if not was_blocked:
                         preproc.reset()
+                        resampler.reset()
                         for kind, _data in self._segmenter.flush():
                             if kind == "end":
                                 self._on_end()
@@ -816,7 +1018,7 @@ class StreamingMicListener:
                     continue
                 was_blocked = False
 
-                pcm16k = preproc.process(downmix_and_resample_pcm16(raw, src_rate, src_ch, 16000))
+                pcm16k = preproc.process(resampler.process(raw))
                 events = self._segmenter.feed(pcm16k)
                 self._on_level(self._segmenter.meter_level)
                 for kind, data in events:
@@ -905,6 +1107,7 @@ class LivePttMicStreamer:
             )
             start_t = time.monotonic()
             preproc = VoicePreProcessor(sample_rate=16000)
+            resampler = AudioResampler(src_rate, src_ch, dst_rate=16000)
             # Buffer the first 100 ms (3200 bytes) before streaming so accidental tiny taps
             # never send dangling fragments without audioStreamEnd.
             min_onset_bytes = 3200
@@ -912,7 +1115,7 @@ class LivePttMicStreamer:
             streaming_started = False
             while not self._stop_event.is_set() and (time.monotonic() - start_t) < 15.0:
                 raw = stream.read(chunk_frames, exception_on_overflow=False)
-                pcm16k = preproc.process(downmix_and_resample_pcm16(raw, src_rate, src_ch, 16000))
+                pcm16k = preproc.process(resampler.process(raw))
                 self._on_level(min(1.0, pcm16_rms(pcm16k) * 14.0))
                 if not pcm16k:
                     continue

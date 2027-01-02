@@ -23,7 +23,10 @@ from gamelingo.app import (
     validate_speak_routing,
 )
 from gamelingo.audio import (
+    AudioResampler,
     EchoGate,
+    HighPassFilter,
+    LoopbackFrameAssembler,
     StreamingVadSegmenter,
     VadSegmenter,
     VoicePreProcessor,
@@ -300,6 +303,89 @@ class TestAudioUtils(unittest.TestCase):
         self.assertGreater(rms_out, rms_in * 2.2)
         self.assertLess(rms_out, 0.25)
 
+    def test_audio_resampler_click_free_48k_and_441k(self) -> None:
+        # Continuous 48 kHz stereo 440 Hz sine split into 4 x 50 ms chunks
+        n_total = 48000 // 5  # 200 ms = 9600 stereo frames
+        t = np.arange(n_total, dtype=np.float32) / 48000.0
+        tone = (np.sin(2.0 * np.pi * 440.0 * t) * 16000.0).astype(np.int16)
+        stereo = np.repeat(tone[:, np.newaxis], 2, axis=1).reshape(-1).tobytes()
+        chunk_bytes = (n_total // 4) * 2 * 2
+        rs = AudioResampler(48000, 2, dst_rate=16000)
+        pieces = [rs.process(stereo[i : i + chunk_bytes]) for i in range(0, len(stereo), chunk_bytes)]
+        joined = np.frombuffer(b"".join(pieces), dtype=np.int16).astype(np.float32)
+        self.assertEqual(joined.size, 3200)  # exact 3:1 decimation
+        # Across chunk boundary (sample 800, 1600, 2400), adjacent diffs must stay smooth (no zero-pad dip)
+        diffs = np.abs(np.diff(joined[100:]))
+        self.assertLess(float(np.max(diffs)), 3200.0)
+
+        # 44.1 kHz mono -> 16 kHz continuous phase
+        rs44 = AudioResampler(44100, 1, dst_rate=16000)
+        n44 = 44100 // 5  # 200 ms
+        t44 = np.arange(n44, dtype=np.float32) / 44100.0
+        mono44 = (np.sin(2.0 * np.pi * 500.0 * t44) * 14000.0).astype(np.int16).tobytes()
+        step44 = (n44 // 4) * 2
+        out44 = b"".join(rs44.process(mono44[i : i + step44]) for i in range(0, len(mono44), step44))
+        arr44 = np.frombuffer(out44, dtype=np.int16)
+        self.assertTrue(3150 <= arr44.size <= 3250)
+
+    def test_surround_7_1_downmix_drops_lfe_and_preserves_center_voice(self) -> None:
+        frames = 2400
+        # Pure LFE explosion (channel 3) must be completely dropped
+        lfe_only = np.zeros((frames, 8), dtype=np.int16)
+        lfe_only[:, 3] = 28000
+        rs = AudioResampler(48000, 8, dst_rate=16000)
+        out_lfe = rs.process(lfe_only.reshape(-1).tobytes())
+        self.assertEqual(pcm16_rms(out_lfe), 0.0)
+
+        # Center-channel speech (channel 2) retains strong level (not diluted by 1/8)
+        rs.reset()
+        t = np.arange(frames, dtype=np.float32) / 48000.0
+        voice = (np.sin(2.0 * np.pi * 600.0 * t) * 20000.0).astype(np.int16)
+        center_only = np.zeros((frames, 8), dtype=np.int16)
+        center_only[:, 2] = voice
+        out_fc = rs.process(center_only.reshape(-1).tobytes())
+        # Naive 1/8 mean would give ~0.054 RMS; weighted FC gives ~0.19 RMS
+        self.assertGreater(pcm16_rms(out_fc), 0.14)
+
+    def test_loopback_frame_assembler_preserves_partial_reads_and_pads_on_idle(self) -> None:
+        asm = LoopbackFrameAssembler(frame_bytes=1600, idle_timeout_s=0.09)
+        part1 = b"\x01\x02" * 640  # 1280 bytes (40 ms)
+        part2 = b"\x03\x04" * 320  # 640 bytes (20 ms)
+        self.assertEqual(asm.push_audio(part1, now=1.00), [])
+        # Short poll gap (< 90 ms) must NOT wipe buffered audio or emit silence
+        self.assertEqual(asm.on_idle_tick(now=1.05), [])
+        # Next arrival completes the 1600-byte frame with zero dropped bytes
+        frames = asm.push_audio(part2, now=1.06)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0], part1 + part2[:320])
+        # After genuine idle gap (>= 90 ms), trailing 320 bytes are zero-padded and preserved
+        tail_frames = asm.on_idle_tick(now=1.16)
+        self.assertEqual(len(tail_frames), 1)
+        self.assertEqual(tail_frames[0][:320], part2[320:])
+        self.assertEqual(tail_frames[0][320:], bytes(1280))
+        # Next idle tick emits pure silence so VAD flushes
+        self.assertEqual(asm.on_idle_tick(now=1.21), [bytes(1600)])
+
+    def test_hpf_removes_sub_bass_and_adaptive_agc_avoids_fan_pumping(self) -> None:
+        hpf = HighPassFilter(cutoff_hz=85.0, sample_rate=16000)
+        rumble = _make_sine_pcm16(35.0, 0.20, rate=16000, amp=0.4)
+        speech = _make_sine_pcm16(500.0, 0.20, rate=16000, amp=0.4)
+        hpf.process(rumble)  # settle
+        rumble_out = hpf.process(rumble)
+        hpf.reset()
+        speech_out = hpf.process(speech)
+        self.assertLess(pcm16_rms(rumble_out), pcm16_rms(rumble) * 0.25)
+        self.assertGreater(pcm16_rms(speech_out), pcm16_rms(speech) * 0.90)
+
+        # Steady 0.009 RMS fan noise (above fixed 0.006 floor) must NOT be pumped to 4x
+        vp = VoicePreProcessor(sample_rate=16000)
+        fan = _make_sine_pcm16(300.0, 0.05, rate=16000, amp=0.012)  # ~0.0085 RMS
+        fan_rms = pcm16_rms(fan)
+        out_fan = fan
+        for _ in range(25):
+            out_fan = vp.process(fan)
+        self.assertLess(pcm16_rms(out_fan), fan_rms * 1.4)
+
     def test_routing_defaults_and_validation(self) -> None:
         self.assertEqual(
             choose_default_loopback([
@@ -575,12 +661,16 @@ class TestGeminiLiveClient(unittest.TestCase):
             aad = msg["setup"]["realtimeInputConfig"]["automaticActivityDetection"]
             self.assertEqual(aad["silenceDurationMs"], 400)
             self.assertNotIn("disabled", aad)
+            self.assertEqual(msg["setup"]["generationConfig"]["temperature"], 0.2)
         off = build_outgoing_setup("gemini-live-1", target_lang="en", server_silence_ms=None)
         self.assertNotIn("realtimeInputConfig", off["setup"])
         lt_out = build_outgoing_setup("gemini-4-live-translate", target_lang="en")
         lt_in = build_incoming_setup("gemini-4-live-translate", target_lang="zh-CN")
         self.assertNotIn("realtimeInputConfig", lt_out["setup"])
         self.assertNotIn("realtimeInputConfig", lt_in["setup"])
+        phrases = AppConfig().effective_phrases()
+        self.assertIn("残血", phrases)
+        self.assertIn("突っ込む", phrases)
 
     def test_warm_standby_reconnects_quietly_without_waiting_for_speech(self) -> None:
         calls: list[bool] = []
@@ -750,7 +840,7 @@ class TestSpeakSourceAutoDetect(unittest.TestCase):
         msg = build_outgoing_setup("gemini-live-1", target_lang="en", voice_name="Achird")
         text = msg["setup"]["systemInstruction"]["parts"][0]["text"]
         self.assertIn("Mandarin Chinese, Japanese, or English", text)
-        self.assertIn("translate it into natural, casual, human-sounding spoken English", text)
+        self.assertIn("translate it accurately into natural, casual, human-sounding spoken English", text)
         self.assertIn("Japanese: do NOT translate", text)
         self.assertIn("English: do NOT translate", text)
         self.assertIn("never answer it", text)
