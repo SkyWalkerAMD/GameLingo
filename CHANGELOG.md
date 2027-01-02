@@ -2,6 +2,14 @@
 
 所有日期均按 **Asia/Tokyo (UTC+9 / JST)** 记录。
 
+## [0.12.0] - 2027-01-02
+
+### Changed
+- **Live 模型锁定为 `gemini-live-1`**：设置页移除模型下拉框，改为只读显示 `gemini-live-1（已锁定）`；听译、说译与自检全部固定使用 `gemini-live-1`。
+- 移除只在 `gemini-4-live-translate` 下可用的「复刻本人原声」音色选项及相关提示。
+- `load_config()` 自动迁移旧配置：`backend` 统一改为 `gemini_live_1`，音色 `replicate` 改为 `Achird`。
+- `gemini_live_client.py` 中的 Live Translate 协议适配代码与单元测试保留，但不再从界面调用。
+
 ## [0.11.0] - 2027-01-02
 
 ### Added

@@ -119,6 +119,18 @@ class TestConfig(unittest.TestCase):
             loaded = load_config(path)
             self.assertEqual(loaded.ptt_key, "G")
 
+    def test_load_migrates_to_locked_gemini_live_1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.local.json"
+            path.write_text(
+                '{"backend": "gemini_live_translate", "gemini_voice_name": "replicate", "ptt_key": "MOUSE5"}',
+                encoding="utf-8",
+            )
+            loaded = load_config(path)
+            self.assertEqual(loaded.backend, "gemini_live_1")
+            self.assertEqual(loaded.gemini_voice_name, "Achird")
+            self.assertEqual(loaded.ptt_key, "MOUSE5")
+
     def test_auto_detect_defaults_and_italian_included(self) -> None:
         cfg = AppConfig()
         self.assertEqual(cfg.listen_source_lang, "auto:asia")

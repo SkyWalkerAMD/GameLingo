@@ -1,6 +1,6 @@
 # GameLingo 架构说明（v0.9.0）
 
-GameLingo 是面向 Windows 的全游戏通用实时双向语音同传桌面工具。`v0.9.0` 采用 **Gemini Live API（`v1beta BidiGenerateContent` 双向持久 WebSocket 长连接）** + **Gemini Voices API / 3.8 Streaming TTS 音色工坊** + **双路本地 Silero VAD ONNX 神经网络人声过滤** + 进程级序列化 `_PortAudioManager` 音频引擎，默认模型为 **`gemini-live-1`**（支持全球 70+ 语言全自动检测，可选切换 `gemini-4-live-translate` 实现本人原声复刻）。
+GameLingo 是面向 Windows 的全游戏通用实时双向语音同传桌面工具。`v0.9.0` 采用 **Gemini Live API（`v1beta BidiGenerateContent` 双向持久 WebSocket 长连接）** + **Gemini Voices API / 3.8 Streaming TTS 音色工坊** + **双路本地 Silero VAD ONNX 神经网络人声过滤** + 进程级序列化 `_PortAudioManager` 音频引擎，默认模型为 **`gemini-live-1`**（支持全球 70+ 语言全自动检测）。自 `v0.12.0` 起界面与配置均锁定 `gemini-live-1`，旧配置里的 `gemini_live_translate` 后端与「复刻本人原声」音色会在加载时自动迁移；`gemini_live_client.py` 中的 Live Translate 协议适配代码保留但不再从界面调用。
 
 ## 整体数据流
 

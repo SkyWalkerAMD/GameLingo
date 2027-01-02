@@ -54,10 +54,8 @@ from .voices import (
     should_use_expressive_tts,
 )
 
-GEMINI_MODELS: list[tuple[str, str]] = [
-    ("Gemini Live 1 (gemini-live-1 · 默认)", "gemini-live-1"),
-    ("Gemini 4 Live Translate (gemini-4-live-translate · 专用同传)", "gemini-4-live-translate"),
-]
+# The Live model is locked to gemini-live-1 (best Chinese accuracy + zh/ja/en relay rules).
+LOCKED_LIVE_MODEL = "gemini-live-1"
 
 
 def _label_to_code(pairs: list[tuple[str, str]], label: str, fallback: str) -> str:
@@ -294,9 +292,7 @@ class GameLingoApp:
             self._log("提示：如在反作弊/管理员权限游戏内全局热键不响应，右键以管理员身份运行 GameLingo 即可。")
 
     def _resolve_model_from_cfg(self) -> str:
-        if self.cfg.backend == "gemini_live_translate":
-            return "gemini-4-live-translate"
-        return "gemini-live-1"
+        return LOCKED_LIVE_MODEL
 
     def _px(self, value: float) -> int:
         """Scale a 96-DPI design pixel value to the current monitor DPI."""
@@ -384,7 +380,6 @@ class GameLingoApp:
 
     def _build_vars(self, model_id: str) -> None:
         self.var_gemini_key = tk.StringVar(value=self.cfg.gemini_api_key)
-        self.var_gemini_model = tk.StringVar(value=_code_to_label(GEMINI_MODELS, model_id))
         self.var_listen_tgt = tk.StringVar(value=_code_to_label(TARGET_LANGUAGES, self.cfg.listen_target_lang))
         self.var_loopback = tk.StringVar(value=self.cfg.loopback_device_name)
         self.var_listen_speak = tk.BooleanVar(value=self.cfg.listen_speak_enabled)
@@ -579,13 +574,7 @@ class GameLingoApp:
         self.entry_key.grid(row=0, column=1, columnspan=2, sticky="ew", pady=P(3))
         ttk.Checkbutton(api_card, text="显示", variable=self.var_show_key, command=self._toggle_key_visibility).grid(row=0, column=3, padx=(P(10), 0))
         ttk.Label(api_card, text="Live 模型", style="Card.TLabel").grid(row=1, column=0, sticky="w", padx=(0, P(10)), pady=P(3))
-        ttk.Combobox(
-            api_card,
-            textvariable=self.var_gemini_model,
-            values=[x[0] for x in GEMINI_MODELS],
-            state="readonly",
-            width=44,
-        ).grid(row=1, column=1, sticky="w", pady=P(3))
+        ttk.Label(api_card, text=f"{LOCKED_LIVE_MODEL}（已锁定）", style="Auto.TLabel").grid(row=1, column=1, sticky="w", pady=P(3))
         self.chk_neural_vad = ttk.Checkbutton(
             api_card,
             text="AI 人声过滤（抗枪声/脚步/键盘）",
@@ -904,8 +893,6 @@ class GameLingoApp:
         use_38 = should_use_expressive_tts(self.cfg.gemini_voice_name, self.cfg.speak_voice_engine)
         if use_38:
             eng_txt = f"发声引擎：{resolve_tts_model(self.cfg.speak_voice_engine)} (高自然度定制声)"
-        elif self.cfg.gemini_voice_name == "replicate":
-            eng_txt = "发声引擎：Live Translate 本人原声复刻"
         else:
             eng_txt = f"发声引擎：Gemini Live 亚秒直连 ({self.cfg.gemini_voice_name})"
         if hasattr(self, "lbl_voice_engine"):
@@ -935,8 +922,8 @@ class GameLingoApp:
             self._update_status_badge()
 
     def _collect_config(self) -> AppConfig:
-        model_id = _label_to_code(GEMINI_MODELS, self.var_gemini_model.get(), "gemini-live-1")
-        self.cfg.backend = "gemini_live_translate" if model_id == "gemini-4-live-translate" else "gemini_live_1"
+        model_id = LOCKED_LIVE_MODEL
+        self.cfg.backend = "gemini_live_1"
         self.cfg.gemini_api_key = self.var_gemini_key.get().strip()
         self.cfg.gemini_voice_name = _label_to_code(self._voice_options, self.var_voice.get(), "Achernar")
         if is_custom_voice_id(self.cfg.gemini_voice_name) or self.cfg.gemini_voice_name not in {c for _, c in GEMINI_LIVE_VOICES}:
@@ -1159,8 +1146,6 @@ class GameLingoApp:
         if self._live_speak_session is None:
             model_id = self._resolve_model_from_cfg()
             use_38 = should_use_expressive_tts(self.cfg.gemini_voice_name, self.cfg.speak_voice_engine)
-            if self.cfg.gemini_voice_name == "replicate" and model_id != "gemini-4-live-translate":
-                self._log("[提示] 「复刻本人原声」需将顶部 Live 模型切为 gemini-4-live-translate，当前已暂用 Achernar。")
             self._live_speak_session = PersistentLiveSession(
                 api_key=self.cfg.effective_gemini_api_key(),
                 model=model_id,

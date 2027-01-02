@@ -114,8 +114,6 @@ PTT_KEYS: list[str] = [
 
 BACKENDS: list[tuple[str, str]] = [
     ("Gemini Live 1 (gemini-live-1 · 全语种/低延迟)", "gemini_live_1"),
-    ("Gemini 4 Live Translate (gemini-4-live-translate · 专用同传)", "gemini_live_translate"),
-    ("Google Cloud 三件套 (REST: STT + Translate + TTS)", "gcp"),
 ]
 
 GEMINI_LIVE_VOICES: list[tuple[str, str]] = [
@@ -130,7 +128,6 @@ GEMINI_LIVE_VOICES: list[tuple[str, str]] = [
     ("Achird (亲切自然男声)", "Achird"),
     ("Puck (轻快活力男声)", "Puck"),
     ("Fola (默认中性)", "Fola"),
-    ("复刻本人原声 (需 Live Translate 模型)", "replicate"),
 ]
 
 STT_MODELS: list[tuple[str, str]] = [
@@ -155,7 +152,7 @@ def get_config_path() -> Path:
 class AppConfig:
     """Persisted user configuration for GameLingo."""
 
-    backend: str = "gemini_live_1"  # "gemini_live_1", "gemini_live_translate", or "gcp"
+    backend: str = "gemini_live_1"  # locked to gemini-live-1; older values are migrated on load
     gcp_api_key: str = ""
     gemini_api_key: str = ""
     gemini_voice_name: str = "Achernar"
@@ -252,6 +249,11 @@ def load_config(path: Path | None = None) -> AppConfig:
     for key, value in raw.items():
         if key in valid_fields:
             setattr(cfg, key, value)
+    # The Live model is locked to gemini-live-1: migrate configs saved by older versions.
+    cfg.backend = "gemini_live_1"
+    if str(cfg.gemini_voice_name).strip().lower() == "replicate":
+        cfg.gemini_voice_name = "Achird"
+        cfg.gemini_voice_label = ""
     return cfg
 
 
