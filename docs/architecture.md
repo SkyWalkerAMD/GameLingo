@@ -32,7 +32,8 @@ GameLingo 是面向 Windows 的全游戏通用实时双向语音同传桌面工�
 ## 长连接省流与低延迟策略
 
 - **预建连接**：点击启动时主动完成 WebSocket 握手与 `setup`，第一句队友报点即享零握手延迟。
-- **静音待机省流**：连续 100 秒无语音时主动关闭空闲连接（避开服务端 120 秒空闲断连 `1008`，且零静音 token 消耗）；下次检测到语音时立刻重连并完整发送已缓冲的预录音段。
+- **热待机（v0.13.0 起）**：连续 100 秒无语音时，先关闭空闲连接（避开服务端 120 秒空闲断连 `1008`），再立刻静默建好一条新连接，下一句话不用再付约 2 秒的握手 + `setup` 时间；空闲连接不发送音频，不消耗 token。
+- **服务端断句（v0.13.0 起）**：`gemini-live-1` 的 `setup` 带 `realtimeInputConfig.automaticActivityDetection.silenceDurationMs = 400`（常量 `LIVE_SERVER_SILENCE_MS`，听译与说译都用）。默认服务端断句是「说完 → 首个译音」延迟的主要来源；实测 400 ms 不比默认更容易把一句话切成两段。手动 VAD（`activityStart`/`activityEnd`）实测反而慢约 300 ms，未采用。Live Translate 分支不加此配置。
 - **自动会话轮换**：累计完成 12 轮对话或收到服务端 `GoAway` 信号时，在句间无缝轮换新会话，防止长对话上下文膨胀拉高输入 token 账单。
 
 ## 线程安全音频引擎（`_PortAudioManager`）

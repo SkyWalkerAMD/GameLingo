@@ -55,11 +55,24 @@ class GeminiSelfTestResult:
         return self.connect_ok and self.translate_ok
 
 
+# Server-side end-of-speech silence for gemini-live-1. Measured 2027-01-02: the default server
+# endpointing took ~0.9 s (zh) / ~0.7 s (ja) from speech end to first translated audio; 400 ms
+# cut that to ~0.48 s / ~0.29 s without splitting sentences more often than the default.
+LIVE_SERVER_SILENCE_MS = 400
+
+
+def _live1_realtime_input_config(silence_ms: int | None) -> dict[str, Any] | None:
+    if not silence_ms or silence_ms <= 0:
+        return None
+    return {"automaticActivityDetection": {"silenceDurationMs": int(silence_ms)}}
+
+
 def build_incoming_setup(
     model: str,
     target_lang: str = "zh-CN",
     phrases: list[str] | None = None,
     voice_name: str = "Fola",
+    server_silence_ms: int | None = LIVE_SERVER_SILENCE_MS,
 ) -> dict[str, Any]:
     """Build BidiGenerateContent setup payload for incoming teammate audio -> text subtitles."""
     glossary = ""
@@ -106,7 +119,7 @@ def build_incoming_setup(
 
     # gemini-live-1 requires responseModalities=["AUDIO"]; incoming mode reads outputAudioTranscription
     # and ignores audio bytes so subtitles stay silent and never cover game footsteps.
-    return {
+    msg_in: dict[str, Any] = {
         "setup": {
             "model": f"models/{model}",
             "systemInstruction": {
@@ -135,6 +148,10 @@ def build_incoming_setup(
             },
         }
     }
+    ric_in = _live1_realtime_input_config(server_silence_ms)
+    if ric_in:
+        msg_in["setup"]["realtimeInputConfig"] = ric_in
+    return msg_in
 
 
 TARGET_LANG_NAMES: dict[str, str] = {
@@ -175,6 +192,7 @@ def build_outgoing_setup(
     voice_name: str = "Fola",
     phrases: list[str] | None = None,
     source_mode: str = "auto_zh_ja_en",
+    server_silence_ms: int | None = LIVE_SERVER_SILENCE_MS,
 ) -> dict[str, Any]:
     """Build BidiGenerateContent setup payload for outgoing user mic -> translated spoken audio.
 
@@ -272,7 +290,7 @@ def build_outgoing_setup(
             f"Speak ONLY the translated callout. NEVER answer the player, NEVER add commentary, and NEVER greet."
         )
 
-    return {
+    msg_out: dict[str, Any] = {
         "setup": {
             "model": f"models/{model}",
             "systemInstruction": {
@@ -294,6 +312,10 @@ def build_outgoing_setup(
             },
         }
     }
+    ric_out = _live1_realtime_input_config(server_silence_ms)
+    if ric_out:
+        msg_out["setup"]["realtimeInputConfig"] = ric_out
+    return msg_out
 
 
 def _strip_leading_zero_pcm(chunk: bytes) -> bytes:
@@ -633,8 +655,9 @@ class PersistentLiveListenSession:
     - Streams live 16 kHz PCM audio chunks during speech and flushes with audioStreamEnd.
     - Emits 24 kHz translated Chinese PCM chunks in real time as they arrive (for headset playback).
     - Emits finalized subtitles + original transcript on turnComplete.
-    - Proactively sleeps after 100 s of silence (under the 120 s server idle timeout, zero idle burn)
-      and seamlessly reconnects on the next speech onset without losing audio.
+    - Warm standby: after 100 s of silence (under the 120 s server idle timeout) the idle socket is
+      swapped for a fresh one right away, so the next callout never pays the ~2 s connect+setup
+      cost. Idle sockets carry no audio, so they burn no tokens.
     - Rotates to a fresh session after 12 completed turns or GoAway to keep context tokens tiny.
     """
 
@@ -756,6 +779,7 @@ class PersistentLiveListenSession:
         assert self._in_queue is not None
         pending_events: list[tuple[str, bytes]] = []
         eager_connect = True
+        quiet_connect = False
         backoff = 1.0
 
         while not self._stop_flag:
@@ -772,11 +796,17 @@ class PersistentLiveListenSession:
 
             eager_connect = False
             try:
-                reason = await self._run_one_connection(pending_events)
+                reason = await self._run_one_connection(pending_events, quiet=quiet_connect)
+                quiet_connect = False
                 backoff = 1.0
                 if reason == "stop":
                     return
                 if reason == "standby":
+                    # Warm standby: an idle socket is closed before the 120 s server timeout and a
+                    # fresh one is opened right away, so the next callout never pays the ~2 s
+                    # connect+setup cost. Idle sockets send no audio, so they cost no tokens.
+                    eager_connect = True
+                    quiet_connect = True
                     continue
                 if reason == "rotate":
                     eager_connect = True
@@ -794,7 +824,7 @@ class PersistentLiveListenSession:
                 await asyncio.sleep(backoff)
                 backoff = min(8.0, backoff * 2.0)
 
-    async def _run_one_connection(self, pending_events: list[tuple[str, bytes]]) -> str:
+    async def _run_one_connection(self, pending_events: list[tuple[str, bytes]], quiet: bool = False) -> str:
         assert self._in_queue is not None
         headers = {"x-goog-api-key": self._api_key}
         if self._direction == "outgoing":
@@ -812,7 +842,8 @@ class PersistentLiveListenSession:
                 phrases=self._phrases,
                 voice_name=self._voice_name,
             )
-        self._emit_status(f"正在连接 {self._model} 长连接...")
+        if not quiet:
+            self._emit_status(f"正在连接 {self._model} 长连接...")
         async with websockets.connect(
             WS_ENDPOINT,
             additional_headers=headers,
@@ -826,7 +857,8 @@ class PersistentLiveListenSession:
             if "error" in ack:
                 raise GcpApiError(redact_secret(str(ack["error"]), self._api_key))
 
-            self._emit_status(f"{self._model} 长连接已就绪（极速流式）")
+            if not quiet:
+                self._emit_status(f"{self._model} 长连接已就绪（极速流式）")
 
             rotate_needed = asyncio.Event()
             stop_reason = {"value": "reconnect"}

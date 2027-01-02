@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import tempfile
@@ -52,6 +53,7 @@ from gamelingo.gcp_client import (
 )
 from gamelingo.gemini_live_client import (
     GeminiLiveClient,
+    PersistentLiveListenSession,
     build_incoming_setup,
     build_outgoing_setup,
     guess_lang_from_text,
@@ -565,6 +567,39 @@ class TestGeminiLiveClient(unittest.TestCase):
         gen = msg["setup"]["generationConfig"]
         self.assertEqual(gen["responseModalities"], ["AUDIO"])
         self.assertEqual(gen["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Fola")
+
+    def test_live_1_setups_use_short_server_silence(self) -> None:
+        out = build_outgoing_setup("gemini-live-1", target_lang="en", voice_name="Achird")
+        inc = build_incoming_setup("gemini-live-1", target_lang="zh-CN")
+        for msg in (out, inc):
+            aad = msg["setup"]["realtimeInputConfig"]["automaticActivityDetection"]
+            self.assertEqual(aad["silenceDurationMs"], 400)
+            self.assertNotIn("disabled", aad)
+        off = build_outgoing_setup("gemini-live-1", target_lang="en", server_silence_ms=None)
+        self.assertNotIn("realtimeInputConfig", off["setup"])
+        lt_out = build_outgoing_setup("gemini-4-live-translate", target_lang="en")
+        lt_in = build_incoming_setup("gemini-4-live-translate", target_lang="zh-CN")
+        self.assertNotIn("realtimeInputConfig", lt_out["setup"])
+        self.assertNotIn("realtimeInputConfig", lt_in["setup"])
+
+    def test_warm_standby_reconnects_quietly_without_waiting_for_speech(self) -> None:
+        calls: list[bool] = []
+
+        class _FakeSession(PersistentLiveListenSession):
+            async def _run_one_connection(self, pending_events, quiet=False):  # type: ignore[override]
+                calls.append(quiet)
+                return "standby" if len(calls) == 1 else "stop"
+
+        statuses: list[str] = []
+        s = _FakeSession(api_key="k", on_status=statuses.append)
+
+        async def _run() -> None:
+            s._in_queue = asyncio.Queue()
+            await asyncio.wait_for(s._supervisor(), timeout=2.0)
+
+        asyncio.run(_run())
+        self.assertEqual(calls, [False, True])
+        self.assertFalse(any("待机" in t for t in statuses))
 
     def test_parse_server_content_drops_tiny_zero_pcm(self) -> None:
         zero_b64 = base64.b64encode(b"\x00\x00\x00\x00").decode("ascii")
